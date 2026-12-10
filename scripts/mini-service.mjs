@@ -11,24 +11,26 @@ import { setTimeout as delay } from 'node:timers/promises';
 const args = process.argv.slice(2);
 const resetting = args.includes('--reset-study');
 if (
-  args.some((arg) => !['--dev', '--stop', '--reset-study', '--confirm'].includes(arg)) ||
+  args.some((arg) => !['--stop', '--reset-study', '--confirm'].includes(arg)) ||
   new Set(args).size !== args.length ||
   resetting !== args.includes('--confirm') ||
   (resetting && args.includes('--stop'))
-) {
-  throw new Error(
-    'Usage: node scripts/mini-service.mjs [--dev] [--stop | --reset-study --confirm]',
-  );
-}
-const development = args.includes('--dev');
+)
+  throw new Error('Usage: node scripts/mini-service.mjs [--stop | --reset-study --confirm]');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const library = join(homedir(), 'Library');
-const bundle = development ? 'com.lingoweave.mini.dev' : 'com.lingoweave.mini';
-const directory = join(library, 'Application Support', bundle, 'service');
+const bundle = 'com.lingoweave.desktop';
+const appRoot = process.env.LINGOWEAVE_DESKTOP_DIR || join(library, 'Application Support', bundle);
+if (!isAbsolute(appRoot)) throw new Error('数据目录须使用绝对路径。');
+if (resetting && (process.env.LINGOWEAVE_DESKTOP_DIR || process.env.LINGOWEAVE_DESKTOP_PORT))
+  throw new Error('个人学习重置仅适用于默认数据目录和端口。');
+const directory = join(appRoot, 'service');
 const tokenFile = join(directory, 'token');
 const metadataFile = join(directory, 'process.json');
 const entry = join(root, 'apps/server/dist/index.js');
-const port = development ? 4311 : 4312;
+const port = Number(process.env.LINGOWEAVE_DESKTOP_PORT ?? '4313');
+if (!Number.isInteger(port) || port < 1024 || port > 65535 || [4310, 4311, 4312].includes(port))
+  throw new Error('服务端口无效。');
 const address = `http://127.0.0.1:${port}`;
 
 async function codexExecutable() {
@@ -304,12 +306,13 @@ async function start() {
     child.on('error', (error) => {
       failure = error;
     });
-    child.on('exit', (code) => {
-      failure = new Error(`Mini service exited (${code}).`);
+    child.on('exit', (code, signal) => {
+      failure = new Error(`Mini service exited (${signal ?? code}).`);
     });
     child.unref();
     await log.close();
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    const deadline = performance.now() + 30_000;
+    while (performance.now() < deadline) {
       if (failure) throw failure;
       if ((await ready()) && ownsPort(child.pid)) {
         await writeFile(
@@ -393,9 +396,7 @@ async function reset() {
     await assertStopped();
     await resetStudyData({ library, bundle, assertStopped, resetPreferences });
   });
-  process.stdout.write(
-    `${development ? 'Dev' : '正式版'}已重置。词书和自定义词表已保留，可重新打开应用。\n`,
-  );
+  process.stdout.write('语织已重置。词书和自定义词表已保留，可重新打开应用。\n');
 }
 
 try {

@@ -1,156 +1,39 @@
 #!/bin/bash
 set -euo pipefail
 
-script_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/lingoweave-review.XXXXXX")"
-binary="$temporary_dir/MiniReviewTests"
-daily_binary="$temporary_dir/MiniDailyStudyTests"
-dev_binary="$temporary_dir/MiniDevPreviewTests"
-client_binary="$temporary_dir/mini-study-client-tests"
-ai_binary="$temporary_dir/mini-ai-client-tests"
-audio_binary="$temporary_dir/mini-audio-client-tests"
-practice_binary="$temporary_dir/mini-practice-client-tests"
-memory_binary="$temporary_dir/mini-memory-client-tests"
-interaction_binary="$temporary_dir/mini-card-interaction-tests"
-browser_binary="$temporary_dir/mini-word-browser-tests"
-cleanup() {
-  /bin/rm -f -- "$binary" "$daily_binary" "$dev_binary" "$client_binary" "$ai_binary" "$audio_binary" "$practice_binary" "$memory_binary" "$interaction_binary" "$browser_binary"
-  /bin/rmdir -- "$temporary_dir"
+script_dir="$(cd "$(dirname "$0")" && pwd -P)"
+. "$script_dir/scripts/select-sdk.sh"
+temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/lingoweave-review.XXXXXX")
+trap 'rm -rf "$temporary_dir"' EXIT
+export LINGOWEAVE_DESKTOP_DIR="$temporary_dir/study"
+LINGOWEAVE_DESKTOP_PORT=$(node -e "const s=require('node:net').createServer(); s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")
+export LINGOWEAVE_DESKTOP_PORT
+
+src="$script_dir/Sources/LingoWeaveMini"
+tests="$script_dir/Tests/LingoWeaveMiniTests"
+models=("$src"/{MiniWord,MiniReview,mini-flow,MiniDailyStudy}.swift)
+client=("${models[@]}" "$src"/{MiniReviewStorage,mini-plan,mini-practice,mini-study-client,mini-audio-client}.swift)
+audio=("${client[@]}" "$src"/{mini-audio-player,mini-audio-controller,mini-lesson-preparation,DesktopCardAudio}.swift)
+
+run_test() {
+  local name="$1"
+  shift
+  swiftc -swift-version 6 "$@" "$tests/$name.swift" -o "$temporary_dir/$name"
+  "$temporary_dir/$name"
 }
-trap cleanup EXIT
 
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/MiniReviewTests.swift" \
-  -o "$binary"
-"$binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/MiniDailyStudyTests.swift" \
-  -o "$daily_binary"
-"$daily_binary"
-
-swiftc -swift-version 6 -D DEBUG \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDevPreview.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/MiniDevPreviewTests.swift" \
-  -o "$dev_binary"
-"$dev_binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-plan.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-assessment-client.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-study-client-tests.swift" \
-  -o "$client_binary"
-"$client_binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-plan.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniChatService.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniChatStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyAI.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-ai-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-pattern-client.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-ai-client-tests.swift" \
-  -o "$ai_binary"
-"$ai_binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-plan.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-player.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-controller.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-lesson-preparation.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-audio-client-tests.swift" \
-  -o "$audio_binary"
-"$audio_binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-plan.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-vocabulary-client.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-practice-client-tests.swift" \
-  -o "$practice_binary"
-"$practice_binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-plan.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-memory-client.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-memory-client-tests.swift" \
-  -o "$memory_binary"
-"$memory_binary"
-
-swiftc -swift-version 6 -D DEBUG \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-flow.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyStudy.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewStorage.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-plan.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-card-typography.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-study-appearance.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniReviewView.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDailyView.swift" \
-  "$script_dir/Sources/LingoWeaveMini/MiniDevPreview.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-client.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-player.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-controller.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-lesson-preparation.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-practice-view.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-audio-footer.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-window-controls.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-card-interaction-tests.swift" \
-  -o "$interaction_binary"
-"$interaction_binary"
-
-swiftc -swift-version 6 \
-  "$script_dir/Sources/LingoWeaveMini/MiniWord.swift" \
-  "$script_dir/Sources/LingoWeaveMini/mini-word-browser.swift" \
-  "$script_dir/Tests/LingoWeaveMiniTests/mini-word-browser-tests.swift" \
-  -o "$browser_binary"
-"$browser_binary"
+run_test MiniReviewTests "${models[@]}"
+run_test MiniDailyStudyTests "${models[@]}"
+run_test MiniDevPreviewTests -D DEBUG "${models[@]}" "$src/MiniDevPreview.swift"
+run_test mini-study-client-tests "${client[@]}" "$src/mini-assessment-client.swift"
+run_test mini-ai-client-tests "${client[@]}" \
+  "$src"/{MiniChatService,MiniChatStorage,MiniDailyAI,mini-ai-client,mini-pattern-client}.swift
+run_test mini-audio-client-tests "${audio[@]}"
+run_test mini-practice-client-tests "${client[@]}" "$src/mini-vocabulary-client.swift"
+run_test mini-memory-client-tests "${client[@]}" "$src/mini-memory-client.swift"
+run_test mini-card-interaction-tests -D DEBUG "${audio[@]}" \
+  "$src"/{mini-card-typography,mini-study-appearance,MiniReviewView,MiniDailyView,MiniDevPreview}.swift \
+  "$src"/{mini-practice-view,mini-audio-footer,mini-window-controls}.swift
+run_test CardFlowTests -D DEBUG "${client[@]}" \
+  "$src"/{DesktopCardFlow,DesktopNavigation,DesktopStudyWriter,MiniDevPreview}.swift
+run_test mini-word-browser-tests "$src"/{MiniWord,mini-word-browser}.swift

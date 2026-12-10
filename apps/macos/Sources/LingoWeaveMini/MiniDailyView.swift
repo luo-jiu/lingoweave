@@ -26,6 +26,7 @@ struct MiniDailyCommands {
     let completeLearning: () -> Void
     let submitTranslation: (String) -> Void
     let advanceTranslation: () -> Void
+    var skipGroupTranslation: (() -> Void)? = nil
     var translationNavigation: MiniTranslationNavigation? = nil
     var memory: MiniMemoryCommands? = nil
     var window: MiniWindowCommands? = nil
@@ -48,6 +49,8 @@ struct MiniDailyView: View {
     var reviewGroupIndex: Int? = nil
     var hasNextReviewGroup = false
     var commands: MiniDailyCommands? = nil
+    var skipsPlannedTranslation = false
+    var awaitingFinalSpelling = false
     var saving = false
     var pauseMessage: String? = nil
     var canResume = true
@@ -156,17 +159,22 @@ struct MiniDailyView: View {
                     wordStudy(word, sentence: sentence).disabled(saving)
                 }
             } else {
-                preparationStatus("Loading examples…", idleTitle: "Examples pending").disabled(saving)
+                preparationStatus("正在准备看词例句…", idleTitle: "看词例句尚未就绪").disabled(saving)
             }
         } else if let session = day.learning {
+            let skip = day.flow?.version == "sliding-window-v2" && day.writingRequired != false
+                ? commands?.skipGroupTranslation : nil
+            let automaticallySkips = skipsPlannedTranslation && skip != nil
             MiniReviewView(
                 session: Binding(
                     get: { day.learning ?? session },
                     set: { day.learning = $0 }
                 ),
-                onFinish: { completeLearning() },
-                finishTitle: "Spelling complete",
-                finishLabel: "Start writing",
+                onFinish: automaticallySkips && awaitingFinalSpelling ? nil : { completeLearning() },
+                finishTitle: "本组拼写完成",
+                finishLabel: automaticallySkips ? "完成本组" : "开始翻译",
+                finishStatus: automaticallySkips && awaitingFinalSpelling ? "正在保存拼写，本组将按计划跳过翻译。" : nil,
+                onSkipTranslation: automaticallySkips ? nil : skip,
                 playWord: playWord,
                 playSentence: playSentence,
                 playSpellingResult: playSpellingResult,
@@ -265,7 +273,7 @@ struct MiniDailyView: View {
                                 .accessibilityIdentifier("memoryMeaning")
                         }
                         if memory.round < 3 || memory.revealed {
-                            memoryExample(sentence)
+                            MiniMemoryExample(sentence: sentence, playWord: playWord, playSentence: playSentence)
                                 .accessibilityIdentifier("memoryExample")
                         }
                         if memory.round == 1 || memory.revealed {
@@ -298,84 +306,26 @@ struct MiniDailyView: View {
 
     private func windowCard(_ visit: MiniMemoryWindow.Visit) -> some View {
         let controls = windowCommands
-        let sentence = sentence(for: visit.word)
-        let filledDots = visit.completedStages
-        return VStack(spacing: 8) {
-            HStack(spacing: 7) {
-                ForEach(0..<3, id: \.self) { stage in
-                    Circle()
-                        .fill(stage < filledDots ? completedDotColor : Color.clear)
-                        .overlay { Circle().stroke(stage < filledDots ? completedDotColor : Color.secondary, lineWidth: 1.4) }
-                        .frame(width: 9, height: 9)
-                        .accessibilityLabel(["初见记忆", "语境回忆", "词义回忆"][stage])
-                        .accessibilityValue(stage < filledDots ? "已完成" : (stage == visit.stage && visit.initial == nil ? "当前阶段" : "待完成"))
-                }
-                if day.phase == .learning, let flow = day.flow {
-                    Spacer(minLength: 4)
-                    Text("\(flow.groupIndex) · \(flow.groupWords.count)/\(flow.groupTarget)")
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        .accessibilityLabel("第 \(flow.groupIndex) 组，已通过 \(flow.groupWords.count) 词，共 \(flow.groupTarget) 词")
-                } else if day.phase == .review, let reviewGroupIndex, let review = day.review, let window = review.relearning {
-                    let done = window.events.count { $0.stage == 2 && $0.remembered }
-                    let total = review.relearningWords?.count ?? 0
-                    Spacer(minLength: 4)
-                    Text("\(reviewGroupIndex) · \(done)/\(total)")
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        .accessibilityLabel("第 \(reviewGroupIndex) 组重学，已通过 \(done) 词，共 \(total) 词")
-                }
+        return MiniWindowCard(visit: visit.face, sentence: sentence(for: visit.word), controls: controls,
+                              playWord: playWord, playSentence: playSentence) {
+            if day.phase == .learning, let flow = day.flow {
+                Spacer(minLength: 4)
+                Text("\(flow.groupIndex) · \(flow.groupWords.count)/\(flow.groupTarget)")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .accessibilityLabel("第 \(flow.groupIndex) 组，已通过 \(flow.groupWords.count) 词，共 \(flow.groupTarget) 词")
+            } else if day.phase == .review, let reviewGroupIndex, let review = day.review, let window = review.relearning {
+                let done = window.events.count { $0.stage == 2 && $0.remembered }
+                let total = review.relearningWords?.count ?? 0
+                Spacer(minLength: 4)
+                Text("\(reviewGroupIndex) · \(done)/\(total)")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .accessibilityLabel("第 \(reviewGroupIndex) 组重学，已通过 \(done) 词，共 \(total) 词")
             }
-            .accessibilityIdentifier("memoryRoundDots")
-            GeometryReader { area in
-                ScrollView {
-                    VStack(spacing: 7) {
-                        if visit.stage != 1 || visit.showsFullCard {
-                            Text(visit.word.spelling)
-                                .font(cardTextSize.font(mediumSize: 34))
-                                .accessibilityIdentifier("learningEnglish")
-                                .onTapGesture { playWord(visit.word) }
-                                .accessibilityAddTraits(.isButton)
-                        }
-                        if visit.showsFullCard {
-                            if !visit.word.phonetic.isEmpty {
-                                Text(visit.word.phonetic).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Text(visit.word.meaning).miniTranslationPrivacy()
-                                .accessibilityIdentifier("memoryMeaning")
-                        }
-                        if visit.stage == 1, !visit.showsFullCard, sentence == nil {
-                            Text(visit.word.meaning).font(.headline).miniTranslationPrivacy()
-                                .help("词义提示回忆（暂无例句）")
-                        }
-                        if visit.stage != 2 || visit.showsFullCard, let sentence {
-                            memoryExample(sentence).accessibilityIdentifier("memoryExample")
-                            if visit.showsFullCard {
-                                Text(sentence.attributedTranslation).font(.caption).foregroundStyle(.secondary)
-                                    .miniTranslationPrivacy()
-                            }
-                        }
-                    }
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, minHeight: area.size.height)
-                    .padding(.horizontal, 4)
-                }
-            }
-            MiniWindowControls(visit: visit, commands: controls)
         }
-        .accessibilityIdentifier("memoryWindowCard")
         .task(id: visit.advancesAutomatically ? visit.id : nil) {
             // Older versions could stop between recording a choice and advancing its card.
             if visit.advancesAutomatically { controls?.advance(nil) }
         }
-    }
-
-    private func memoryExample(_ sentence: MiniStudySentence) -> some View {
-        Text(sentence.attributedEnglish(appearance: appearance, includesAudioLinks: true)).font(.callout)
-            .environment(\.openURL, OpenURLAction { url in
-                if url.scheme == "lingoweave-word" { playWord(sentence.word) }
-                else { playSentence(sentence) }
-                return .handled
-            })
-            .accessibilityAddTraits(.isButton)
     }
 
     private func advanceMemory(_ remembered: Bool) {
@@ -420,7 +370,20 @@ struct MiniDailyView: View {
             .padding(.vertical, 2)
             .id(task.id)
         } else {
-            preparationStatus("Loading prompts…", idleTitle: "Prompts pending")
+            VStack(spacing: 12) {
+                preparationStatus("AI 正在准备本组翻译例句…", idleTitle: "本组翻译例句尚未就绪")
+                skipUnansweredTranslation
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var skipUnansweredTranslation: some View {
+        if day.flow != nil, day.translationIndex == day.translationGroupStart,
+           day.translation.count == day.translationGroupStart, let skip = commands?.skipGroupTranslation {
+            Button("跳过本组翻译", action: skip)
+                .miniStudyButton()
+                .accessibilityIdentifier("skipGroupTranslation")
         }
     }
 
@@ -525,6 +488,7 @@ struct MiniDailyView: View {
             MiniStudyIconButton(title: "上一题", systemImage: "arrow.left") { navigation.select(index - 1) }
                 .disabled(index <= day.translationGroupStart)
                 .accessibilityIdentifier("previousTranslation")
+            skipUnansweredTranslation
             Spacer(minLength: 0)
             if changed, let attempt {
                 MiniStudyIconButton(title: "还原", systemImage: "arrow.uturn.backward") {
@@ -626,7 +590,7 @@ struct MiniDailyView: View {
                 Text(preparationError ?? idleTitle)
                     .font(.callout)
                     .multilineTextAlignment(.center)
-                Button(preparationError == nil ? "Load" : "Retry", action: retryPreparation)
+                Button(preparationError == nil ? "准备例句" : "重新准备", action: retryPreparation)
                     .miniStudyButton()
             }
         }
@@ -836,5 +800,88 @@ private struct MiniLessonPreparationView: View {
         case .complete: "已完成"
         case .failed: "准备中断"
         }
+    }
+}
+
+struct MiniWindowCard<Progress: View>: View {
+    let visit: MiniWindowFace
+    let sentence: MiniStudySentence?
+    let controls: MiniWindowCommands?
+    let playWord: (MiniWord) -> Void
+    let playSentence: (MiniStudySentence) -> Void
+    @ViewBuilder var groupProgress: () -> Progress
+
+    @Environment(\.miniCardTextSize) private var cardTextSize
+    @Environment(\.miniStudyAppearance) private var appearance
+    private var completedDotColor: Color { appearance.isSimple ? .primary : .green }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 7) {
+                ForEach(0..<3, id: \.self) { stage in
+                    Circle()
+                        .fill(stage < visit.completedStages ? completedDotColor : Color.clear)
+                        .overlay { Circle().stroke(stage < visit.completedStages ? completedDotColor : Color.secondary, lineWidth: 1.4) }
+                        .frame(width: 9, height: 9)
+                        .accessibilityLabel(["初见记忆", "语境回忆", "词义回忆"][stage])
+                        .accessibilityValue(stage < visit.completedStages ? "已完成" : (stage == visit.stage && visit.initial == nil ? "当前阶段" : "待完成"))
+                }
+                groupProgress()
+            }
+            .accessibilityIdentifier("memoryRoundDots")
+            GeometryReader { area in
+                ScrollView {
+                    VStack(spacing: 7) {
+                        if visit.stage != 1 || visit.showsFullCard {
+                            Text(visit.word.spelling)
+                                .font(cardTextSize.font(mediumSize: 34))
+                                .accessibilityIdentifier("learningEnglish")
+                                .onTapGesture { playWord(visit.word) }
+                                .accessibilityAddTraits(.isButton)
+                        }
+                        if visit.showsFullCard {
+                            if !visit.word.phonetic.isEmpty {
+                                Text(visit.word.phonetic).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text(visit.word.meaning).miniTranslationPrivacy()
+                                .accessibilityIdentifier("memoryMeaning")
+                        }
+                        if visit.stage == 1, !visit.showsFullCard, sentence == nil {
+                            Text(visit.word.meaning).font(.headline).miniTranslationPrivacy()
+                                .help("词义提示回忆（暂无例句）")
+                        }
+                        if visit.stage != 2 || visit.showsFullCard, let sentence {
+                            MiniMemoryExample(sentence: sentence, playWord: playWord, playSentence: playSentence).accessibilityIdentifier("memoryExample")
+                            if visit.showsFullCard {
+                                Text(sentence.attributedTranslation).font(.caption).foregroundStyle(.secondary)
+                                    .miniTranslationPrivacy()
+                            }
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, minHeight: area.size.height)
+                    .padding(.horizontal, 4)
+                }
+            }
+            MiniWindowControls(face: visit, commands: controls)
+        }
+        .accessibilityIdentifier("memoryWindowCard")
+    }
+}
+
+private struct MiniMemoryExample: View {
+    let sentence: MiniStudySentence
+    let playWord: (MiniWord) -> Void
+    let playSentence: (MiniStudySentence) -> Void
+    @Environment(\.miniStudyAppearance) private var appearance
+
+    var body: some View {
+        Text(sentence.attributedEnglish(appearance: appearance, includesAudioLinks: true)).font(.callout)
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "lingoweave-word" { playWord(sentence.word) }
+                else { playSentence(sentence) }
+                return .handled
+            })
+            .accessibilityAddTraits(.isButton)
     }
 }

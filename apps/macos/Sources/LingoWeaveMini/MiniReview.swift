@@ -92,15 +92,20 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
         startWindowSpelling(seed: seed)
     }
 
-    /// Mirror the service's UUID-seeded Fisher–Yates permutation only on entry from a window.
     mutating func startWindowSpelling(seed: UUID) {
         phase = words.isEmpty ? .finished : .spelling
         queue = words
         spellingDraft = ""
-        guard words.count >= 2 else { return }
+        shuffleSpellingQueue(seed: seed, round: 1)
+    }
+
+    /// Mirror the service's UUID-seeded spelling order for this command.
+    private mutating func shuffleSpellingQueue(seed: UUID, round: Int) {
+        let candidates = queue
+        guard candidates.count >= 2 else { return }
         var state = UInt32(seed.uuidString.prefix(8), radix: 16) ?? 1
         if state == 0 { state = 1 }
-        var order = Array(words.indices)
+        var order = Array(candidates.indices)
         for index in 0..<(order.count - 1) {
             state ^= state << 13
             state ^= state >> 17
@@ -109,8 +114,8 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
             let next = min + Int(state) % (order.count - min)
             order.swapAt(index, next)
         }
-        queue = order.map { words[$0] }
-        spellingRounds = (spellingRounds ?? []) + [.init(round: 1, order: order)]
+        queue = order.map { candidates[$0] }
+        spellingRounds = (spellingRounds ?? []) + [.init(round: round, order: order)]
     }
 
     var currentWord: MiniWord? { queue.first }
@@ -124,7 +129,6 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
     }
 
     /// A further prompt within this round already has a server-assigned position.
-    /// Shuffles, phase changes and the relearning window wait for the command receipt.
     var hasKnownNextJudgment: Bool { phase == .judgment && queue.count > 1 }
     var hasKnownNextSpelling: Bool {
         guard phase == .spelling, let attempt = lastSpellingAttempt, let next = queue.dropFirst().first else { return false }
@@ -192,7 +196,7 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
     }
 
     @discardableResult
-    mutating func advanceJudgment(markWrong: Bool = false, at time: Date = .now) -> Bool {
+    mutating func advanceJudgment(markWrong: Bool = false, at time: Date = .now, seed: UUID? = nil) -> Bool {
         guard let rating = currentJudgment, let word = currentWord,
               let event = judgmentEvents.indices.last else { return false }
         let final: MiniReviewJudgment = markWrong ? .forgotten : rating
@@ -202,14 +206,37 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
         queue.removeFirst()
         if final != .clear {
             let repeatCount = judgmentEvents.count { $0.word == word && ($0.final == .forgotten || $0.final == .fuzzy) }
-            if repeatCount < 3 { queue.append(word) }
+            if repeatCount < 3 {
+                queue.append(word)
+            } else if usesWindowFlow {
+                if relearningWords == nil { relearningWords = [] }
+                relearningWords?.append(word)
+            }
         }
 
-        if queue.isEmpty {
+        if queue.isEmpty, usesWindowFlow, let seed {
+            if let targets = relearningWords, !targets.isEmpty {
+                var window = MiniMemoryWindow(version: "interleaved-v2", size: 5, gap: 3, members: [],
+                                              visit: nil, events: [], sequence: 0, forceUnseen: false)
+                for word in targets.prefix(window.size) { window.admit(word, at: time) }
+                window.selectNext(id: seed, preferred: nil, at: time)
+                relearning = window
+            } else {
+                startWindowSpelling(seed: seed)
+            }
+        } else if queue.isEmpty, let seed {
+            startWindowSpelling(seed: seed)
+        } else if queue.isEmpty {
             phase = .spelling
             queue = words
             spellingDraft = ""
         }
+        return true
+    }
+
+    mutating func clearPendingJudgment() -> Bool {
+        guard currentJudgment != nil else { return false }
+        judgmentEvents.removeLast()
         return true
     }
 
@@ -252,7 +279,7 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
     }
 
     @discardableResult
-    mutating func advanceSpelling() -> Bool {
+    mutating func advanceSpelling(seed: UUID? = nil) -> Bool {
         guard phase == .spelling, spellingState == .readyToAdvance || spellingState == .skipped,
               let attempt = lastSpellingAttempt else { return false }
         queue.removeFirst()
@@ -263,14 +290,24 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
             if queue.isEmpty && spellingAttempts.contains(where: {
                 $0.encounter == attempt.encounter && $0.kind == .first && !$0.correct
             }) {
-                queue = words
+                queue = seed == nil ? words : spellingAttempts.filter {
+                    $0.kind == .first && $0.encounter == attempt.encounter
+                }.map(\.word)
             }
         } else if attempt.kind == .correction {
             queue.append(attempt.word)
         }
         spellingDraft = ""
         spellingState = .awaitingFirst
-        if queue.isEmpty { phase = .finished }
+        if let next = queue.first {
+            if let seed, spellingAttempts.contains(where: {
+                $0.kind == .first && $0.encounter == attempt.encounter && $0.word == next
+            }) {
+                shuffleSpellingQueue(seed: seed, round: attempt.encounter + 1)
+            }
+        } else {
+            phase = .finished
+        }
         return true
     }
 }

@@ -29,7 +29,9 @@ struct MiniAIJob: Decodable, Sendable, Identifiable {
     let requestId: UUID
     let kind: Kind
     let status: Status
+    var stoppedByTranslationSetting: Bool? = nil
     let dayId: String?
+    var groupId: UUID? = nil
     let attemptId: UUID?
     let conversationId: String
     var dialogueStep: String? = nil
@@ -73,6 +75,7 @@ struct MiniAIStart: Codable, Sendable {
     let kind: MiniAIJob.Kind
     let timezone: String
     var dayId: String? = nil
+    var groupId: UUID? = nil
     var attemptId: UUID? = nil
     var word: MiniWord? = nil
     let conversationId: String
@@ -82,7 +85,7 @@ struct MiniAIStart: Codable, Sendable {
     let effort: String
 
     private enum CodingKeys: String, CodingKey {
-        case requestId, kind, timezone, dayId, attemptId, word, conversationId, message, dialogueStep, model, effort
+        case requestId, kind, timezone, dayId, groupId, attemptId, word, conversationId, message, dialogueStep, model, effort
     }
 
     func encode(to encoder: Encoder) throws {
@@ -91,6 +94,7 @@ struct MiniAIStart: Codable, Sendable {
         try values.encode(kind, forKey: .kind)
         try values.encode(timezone, forKey: .timezone)
         try values.encodeIfPresent(dayId, forKey: .dayId)
+        try values.encodeIfPresent(groupId?.uuidString.lowercased(), forKey: .groupId)
         try values.encodeIfPresent(attemptId?.uuidString.lowercased(), forKey: .attemptId)
         try values.encodeIfPresent(word, forKey: .word)
         try values.encode(conversationId, forKey: .conversationId)
@@ -101,13 +105,14 @@ struct MiniAIStart: Codable, Sendable {
     }
 
     init(requestId: UUID = UUID(), kind: MiniAIJob.Kind, timezone: String = TimeZone.current.identifier,
-         dayId: String? = nil, attemptId: UUID? = nil, word: MiniWord? = nil,
+         dayId: String? = nil, groupId: UUID? = nil, attemptId: UUID? = nil, word: MiniWord? = nil,
          conversationId: String = "advisor", message: String? = nil, dialogueStep: String? = nil,
          model: String = MiniAISelection.initial.model, effort: String = MiniAISelection.initial.effort) {
         self.requestId = requestId
         self.kind = kind
         self.timezone = timezone
         self.dayId = dayId
+        self.groupId = groupId
         self.attemptId = attemptId
         self.word = word
         self.conversationId = conversationId
@@ -145,7 +150,7 @@ struct MiniAIClient: Sendable {
     }
 
     func start(_ request: MiniAIStart) async throws -> MiniAIJob {
-        try await study.serviceRequest(path: "ai/start", body: JSONEncoder().encode(request))
+        try await study.serviceRequest(path: "ai/start", body: JSONEncoder().encode(request), retryTransport: request.groupId == nil)
     }
 
     func job(_ id: UUID) async throws -> MiniAIJob {

@@ -89,18 +89,13 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
            let icon = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = icon
         }
-        #if DEBUG
-        let title = "LingoWeave Mini Dev"
-        #else
-        let title = "LingoWeave Mini"
-        #endif
         let panel = MiniPanel(
             contentRect: NSRect(x: 0, y: 0, width: 360, height: 300),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        panel.title = title
+        panel.title = "语织"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.titlebarSeparatorStyle = .none
@@ -219,8 +214,16 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         NSApp.windowsMenu = windows
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task {
+            // Only wait for this process's local writes. HTTP can resume on the next launch.
+            let saved = await DesktopApplication.writer.flushToDisk()
+            sender.reply(toApplicationShouldTerminate: saved)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        MiniStudyClient.reviewJournal.finishOnQuit()
         MiniStudyClient.draftJournal.finishOnQuit()
         NotificationCenter.default.removeObserver(self)
         if let hotKey { UnregisterEventHotKey(hotKey) }

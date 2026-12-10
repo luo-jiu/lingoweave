@@ -245,6 +245,15 @@ struct MiniPlanView: View {
                 longTerm.dailyNewGoal = value.dailyNewGoal
                 longTerm.groupSize = value.groupSize
             }))
+            Toggle("不翻译", isOn: Binding(
+                get: { longTerm.skipTranslation == true },
+                set: { longTerm.skipTranslation = $0 }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.callout)
+            .help("整组拼写完成后直接结算")
+            .accessibilityIdentifier("planSkipTranslation")
             Text("每天都可以复习到期词。新词休息日可自行加练一组。")
                 .font(.caption).foregroundStyle(.secondary)
         }

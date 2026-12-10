@@ -90,6 +90,7 @@ final class MiniAudioController: ObservableObject {
     private let maximumPolls: Int
     private let sentenceDelayNanoseconds: UInt64
     private let preparationRetryDelay: Duration
+    private let clock = ContinuousClock()
     private var presentation: MiniAudioPresentation?
     private var visitId = UUID()
     private var autoAttempted = false
@@ -103,6 +104,25 @@ final class MiniAudioController: ObservableObject {
     private var receiptToken = UUID()
     private var prefetchToken = UUID()
     private var preparationTasks: [String: Task<Void, Never>] = [:]
+    private var preparationQueue: [MiniAudioTarget] = []
+    private var preparedAssets: [String: (asset: MiniAudioAsset, expires: ContinuousClock.Instant)] = [:]
+    // Pinned for this preparation scope: a twenty-word group with examples already
+    // exceeds the opportunistic cache's count limit.
+    private var preparedClips: [String: (asset: MiniAudioAsset, data: Data)] = [:]
+    var onLocalStart: ((MiniLocalAudioStart) -> Void)?
+    private var lastLocalSubmission: UUID?
+
+    func alignForSpellingResult(_ id: UUID, showing card: MiniAudioPresentation?, visible: Bool, muted: Bool) -> Bool {
+        guard id != lastLocalSubmission, card?.preview != true, let refresh, onLocalStart != nil else { return false }
+        lastLocalSubmission = id
+        update(card, visible: visible, muted: muted, suppressAutomatic: true, refresh: refresh)
+        return visible && !muted && card?.enabled != false
+    }
+
+    func reportLocalStart(_ start: MiniLocalAudioStart) async throws -> Int? {
+        try await client.observed(start).learningRevision
+    }
+    private let audioFiles = NSCache<NSUUID, NSData>()
     private var pendingStarts: [MiniAudioPlaybackStart] = []
     private var recoveryLoaded = false
     private var recoveryAllowed = false
@@ -119,6 +139,8 @@ final class MiniAudioController: ObservableObject {
         self.maximumPolls = maximumPolls
         self.sentenceDelayNanoseconds = sentenceDelayNanoseconds
         self.preparationRetryDelay = preparationRetryDelay
+        audioFiles.countLimit = 24
+        audioFiles.totalCostLimit = 8 * 1_024 * 1_024
     }
 
     func setVolume(_ volume: Double) {
@@ -126,6 +148,7 @@ final class MiniAudioController: ObservableObject {
     }
 
     func update(_ next: MiniAudioPresentation?, visible: Bool, muted: Bool,
+                suppressAutomatic: Bool = false,
                 refresh: @escaping (Int?) async throws -> Void) {
         self.refresh = refresh
         let identityChanged = presentation?.id != next?.id || presentation?.preview != next?.preview
@@ -151,7 +174,7 @@ final class MiniAudioController: ObservableObject {
         // A hidden, muted or paused visit must not be replayed later on resume.
         guard !autoAttempted, next.automatic else { return }
         autoAttempted = true
-        guard visible, !muted, next.enabled else { return }
+        guard visible, !muted, next.enabled, !suppressAutomatic else { return }
         let targets = next.automaticTargets
         guard let first = targets.first else { return }
         play(first, automatic: true, followedBy: targets.dropFirst().first)
@@ -163,8 +186,9 @@ final class MiniAudioController: ObservableObject {
             preparationScope = scope
         }
         for target in targets where preparationItems[target.requestKey] == nil {
-            startPreparation(target)
+            enqueuePreparation(target)
         }
+        drainPreparation()
     }
 
     func preparationItem(for target: MiniAudioTarget, scope: String?) -> MiniAudioPreparationItem {
@@ -185,8 +209,21 @@ final class MiniAudioController: ObservableObject {
         for target in targets {
             guard let item = preparationItems[target.requestKey],
                   item.status == .failed || item.status == .waiting,
-                  preparationTasks[target.requestKey] == nil else { continue }
-            startPreparation(target)
+                  preparationTasks[target.requestKey] == nil,
+                  !preparationQueue.contains(where: { $0.requestKey == target.requestKey }) else { continue }
+            enqueuePreparation(target)
+        }
+        drainPreparation()
+    }
+
+    private func enqueuePreparation(_ target: MiniAudioTarget) {
+        preparationItems[target.requestKey] = MiniAudioPreparationItem(target: target, status: .waiting)
+        preparationQueue.append(target)
+    }
+
+    private func drainPreparation() {
+        while preparationTasks.count < 3, !preparationQueue.isEmpty {
+            startPreparation(preparationQueue.removeFirst())
         }
     }
 
@@ -195,7 +232,12 @@ final class MiniAudioController: ObservableObject {
         preparationItems[key] = MiniAudioPreparationItem(target: target, status: busyTarget == nil ? .requesting : .waiting)
         preparationTasks[key] = Task { [weak self] in
             guard let self else { return }
-            defer { if prefetchToken == token { preparationTasks[key] = nil } }
+            defer {
+                if prefetchToken == token {
+                    preparationTasks[key] = nil
+                    drainPreparation()
+                }
+            }
             var request = MiniAudioRequest(target: target)
             let maximumRetries = 3
             for attempt in 0...maximumRetries {
@@ -233,6 +275,8 @@ final class MiniAudioController: ObservableObject {
         let result = try await client.request(request, retryTransport: false)
         try checkPreparation(token)
         if let asset = result.asset {
+            try await prepareClip(asset, key: key, token: token)
+            remember(asset, key: key)
             preparationItems[key] = MiniAudioPreparationItem(target: request.target, status: .ready, asset: asset)
             return
         }
@@ -252,6 +296,8 @@ final class MiniAudioController: ObservableObject {
                 guard let asset = snapshot.assets.first(where: { $0.id == assetId }) else {
                     throw MiniStudyClientError.invalidResponse
                 }
+                try await prepareClip(asset, key: key, token: token)
+                remember(asset, key: key)
                 preparationItems[key] = MiniAudioPreparationItem(target: request.target, status: .ready, job: job, asset: asset)
                 return
             case .failed, .interrupted:
@@ -267,11 +313,20 @@ final class MiniAudioController: ObservableObject {
         guard !Task.isCancelled, prefetchToken == token else { throw CancellationError() }
     }
 
+    private func prepareClip(_ asset: MiniAudioAsset, key: String, token: UUID) async throws {
+        let data = try await audioData(for: asset)
+        try checkPreparation(token)
+        preparedClips[key] = (asset, data)
+    }
+
     private func cancelPreparation() {
         prefetchToken = UUID()
         for task in preparationTasks.values { task.cancel() }
         preparationTasks = [:]
+        preparationQueue = []
         preparationItems = [:]
+        preparedAssets = [:]
+        preparedClips = [:]
         preparationScope = nil
     }
 
@@ -295,7 +350,9 @@ final class MiniAudioController: ObservableObject {
               (card?.preview ?? preview) == preview else { return }
         guard !muted else { notice = "已静音，打开声音后可以重播。"; return }
         guard spellingResult != nil || target.word == card?.word else { return }
-        if !preview {
+        let localStart = (card?.context != nil || spellingResult?.submissionId != nil) && !preview ? onLocalStart : nil
+        let needsAuthorization = !preview && localStart == nil
+        if needsAuthorization {
             if spellingResult != nil { recoveryAllowed = true }
             loadRecoveryIfNeeded()
             guard recoveryLoaded else { return }
@@ -309,16 +366,33 @@ final class MiniAudioController: ObservableObject {
         }
         busyTarget = target
         notice = nil
+        // A ready card plays within this input event. No service request or queued
+        // task can delay it, and the next key press can interrupt it immediately.
+        func beginLocal(_ asset: MiniAudioAsset, _ bytes: Data, _ report: (MiniLocalAudioStart) -> Void) throws {
+            guard try player.play(bytes) else { throw MiniAudioFailure.playback }
+            let heardAt = Date.now
+            playingTarget = target
+            busyTarget = nil
+            let request = MiniAudioPlaybackRequest(requestId: UUID(), assetId: asset.id, visitId: visit,
+                mode: automatic ? .automatic : .manual, context: spellingResult == nil ? card?.context : nil,
+                spellingSubmissionId: spellingResult?.submissionId)
+            report(MiniLocalAudioStart(playback: request, occurredAt: heardAt))
+        }
+        if let localStart, notBefore == nil, let clip = preparedClips[target.requestKey] {
+            do { try beginLocal(clip.asset, clip.data, localStart) }
+            catch { stop(); notice = error.localizedDescription }
+            return
+        }
         task = Task { [weak self] in
             guard let self else { return }
             defer { if operation == token { authorizing = false } }
             do {
                 let asset = try await readyAsset(target, regenerate: false)
                 try ensureCurrent(token, visit: visit, preview: preview)
-                let bytes = try await client.file(asset.id)
+                let bytes = try await audioData(for: asset)
                 try ensureCurrent(token, visit: visit, preview: preview)
                 var authorization: MiniAudioPlaybackReceipt?
-                if !preview {
+                if needsAuthorization {
                     authorizing = true
                     authorization = try await client.authorize(MiniAudioPlaybackRequest(
                         requestId: UUID(), assetId: asset.id, visitId: visit,
@@ -326,13 +400,13 @@ final class MiniAudioController: ObservableObject {
                         context: spellingResult == nil ? card?.context : nil,
                         spellingSubmissionId: spellingResult?.submissionId))
                     try ensureCurrent(token, visit: visit, preview: false)
-                    // Refresh a committed support fact before accepting further study commands.
-                    try await refresh?(authorization?.learningRevision)
-                    try ensureCurrent(token, visit: visit, preview: false)
-                    authorizing = false
                 }
                 if let notBefore { try await ContinuousClock().sleep(until: notBefore) }
                 try ensureCurrent(token, visit: visit, preview: preview)
+                if let localStart {
+                    try beginLocal(asset, bytes, localStart)
+                    return
+                }
                 guard try player.play(bytes) else { throw MiniAudioFailure.playback }
                 playingTarget = target
                 busyTarget = nil
@@ -346,6 +420,9 @@ final class MiniAudioController: ObservableObject {
                     automaticNextTarget = nil
                 }
                 retryReceipts()
+                // The service has already committed the support fact. Refresh the local
+                // revision while this clip plays, keeping study writes serialized.
+                try? await refresh?(authorization.learningRevision)
             } catch is CancellationError {
                 return
             } catch {
@@ -379,6 +456,8 @@ final class MiniAudioController: ObservableObject {
     func regenerate(_ target: MiniAudioTarget, voice: String? = nil) {
         guard let card = presentation else { return }
         guard visible, card.enabled, target.word == card.word else { return }
+        preparedAssets[target.requestKey] = nil
+        preparedClips[target.requestKey] = nil
         stop()
         let token = operation
         busyTarget = target
@@ -386,7 +465,10 @@ final class MiniAudioController: ObservableObject {
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await readyAsset(target, regenerate: true, voice: voice)
+                let asset = try await readyAsset(target, regenerate: true, voice: voice)
+                let data = try await audioData(for: asset)
+                guard operation == token else { return }
+                preparedClips[target.requestKey] = (asset, data)
                 guard operation == token else { return }
                 busyTarget = nil
                 notice = "音频已重新生成，可以重播试听。"
@@ -416,6 +498,7 @@ final class MiniAudioController: ObservableObject {
         presentation = nil
         pauseReceiptDrain()
         cancelPreparation()
+        audioFiles.removeAllObjects()
     }
 
     private func pauseReceiptDrain() {
@@ -451,9 +534,9 @@ final class MiniAudioController: ObservableObject {
                     hasPendingReceipt = !remaining.isEmpty
                 } catch {
                     if Task.isCancelled { return }
-                    pendingStarts.removeAll { $0.requestId == first.requestId }
-                    hasPendingReceipt = !pendingStarts.isEmpty
-                    try? recovery.save(pendingStarts)
+                    // The server can have accepted this exact ID before the
+                    // connection broke. Retry unchanged on the next opportunity.
+                    return
                 }
             }
         }
@@ -475,11 +558,23 @@ final class MiniAudioController: ObservableObject {
     }
 
     private func readyAsset(_ target: MiniAudioTarget, regenerate: Bool, voice: String? = nil) async throws -> MiniAudioAsset {
+        let key = target.requestKey
+        if !regenerate, let clip = preparedClips[key] { return clip.asset }
+        if !regenerate, let cached = preparedAssets[key], cached.expires > clock.now {
+            return cached.asset
+        }
         let result = try await client.request(MiniAudioRequest(target: target,
             operation: regenerate ? .regenerate : .ensure, voice: voice), retryTransport: true)
-        if !regenerate, let asset = result.asset { return asset }
+        try Task.checkCancellation()
+        if !regenerate, let asset = result.asset {
+            remember(asset, key: key)
+            return asset
+        }
         guard var job = result.job else {
-            if let asset = result.asset { return asset }
+            if let asset = result.asset {
+                remember(asset, key: key)
+                return asset
+            }
             throw MiniAudioFailure.interrupted
         }
         for _ in 0..<maximumPolls {
@@ -487,6 +582,8 @@ final class MiniAudioController: ObservableObject {
             if job.status == .completed, let id = job.assetId {
                 let snapshot = try await client.snapshot()
                 guard let asset = snapshot.assets.first(where: { $0.id == id }) else { throw MiniStudyClientError.invalidResponse }
+                try Task.checkCancellation()
+                remember(asset, key: key)
                 return asset
             }
             if !job.status.isActive { throw MiniStudyClientError.service(job.error ?? "音频生成中断，可以重新生成这一条。") }
@@ -494,5 +591,19 @@ final class MiniAudioController: ObservableObject {
             job = try await client.job(job.id)
         }
         throw MiniAudioFailure.notReady
+    }
+
+    private func remember(_ asset: MiniAudioAsset, key: String) {
+        preparedAssets[key] = (asset, clock.now.advanced(by: .seconds(12)))
+    }
+
+    private func audioData(for asset: MiniAudioAsset) async throws -> Data {
+        if let clip = preparedClips[asset.target.requestKey], clip.asset.id == asset.id { return clip.data }
+        let key = asset.id as NSUUID
+        if let cached = audioFiles.object(forKey: key) { return cached as Data }
+        let bytes = try await client.file(asset.id)
+        try Task.checkCancellation()
+        audioFiles.setObject(bytes as NSData, forKey: key, cost: bytes.count)
+        return bytes
     }
 }

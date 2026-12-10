@@ -11,12 +11,13 @@ struct MiniAIClientTests {
         try tests.testPendingAIAndDraftRecovery()
         try tests.testQualitativeAndLegacyFeedback()
         try tests.testWritingPromptsKeepSubmittedMaterial()
+        try tests.testTranslationPrefetchDuringMemory()
         try tests.testServerTaskAndReceiptDecoding()
         try tests.testAISelectionAndQueuedAssessment()
         try await tests.testLessonReadRecovery()
         try tests.testFrameIntroductionsRespectStudyOrder()
         try tests.testDialogueRequestsPreserveLearnerAuthorship()
-        print("10 mini AI client, model selection, curriculum entry and material tests passed.")
+        print("11 mini AI client, model selection, curriculum entry and material tests passed.")
         let environment = ProcessInfo.processInfo.environment
         if let address = environment["MINI_TEST_AI_SERVICE_URL"], let url = URL(string: address),
            let token = environment["MINI_TEST_AI_TOKEN_PATH"] {
@@ -130,6 +131,37 @@ struct MiniAIClientTests {
         let legacy = Data(#"{"outcome":"partial","comment":"保留原点评","tip":"旧提示","usefulPhrase":"an apple"}"#.utf8)
         let old = try JSONDecoder().decode(MiniTranslationFeedback.self, from: legacy)
         expect(old.outcome == .partial && old.comment == "保留原点评", "Historical graded feedback remains readable without rewriting it")
+    }
+
+    private func testTranslationPrefetchDuringMemory() throws {
+        var ledger = MiniDailyLedger()
+        var day = ledger.beginOrResume(deck: [word])
+        let now = Date()
+        let groupId = UUID()
+        var window = MiniMemoryWindow(version: "sliding-window-v2", size: 5, gap: 2, members: [],
+                                      events: [], sequence: 0, forceUnseen: false)
+        window.admit(word, at: now)
+        day.flow = MiniLearningFlow(version: "sliding-window-v2", targetDate: "2026-12-10", dailyNewGoal: 1,
+                                    completedBeforeRun: 0, groupSize: 1, candidates: [word], candidateIndex: 1,
+                                    window: window, groupId: groupId, groupIndex: 1, groupStartedAt: now,
+                                    groupTarget: 1, groupWords: [], translationWords: [], groups: [], completed: [], goalReached: false)
+        day.writingMode = "prepared"
+        day.learning = nil
+        expect(MiniDailyAI.preparationKind(for: day, skipTranslation: true) == .prepare,
+               "Skipping writing still prepares the learning card")
+        _ = day.addSentences([.init(word: word, english: "I have an apple.", chinese: "我有一个苹果。")])
+        expect(day.learning == nil && MiniDailyAI.preparationKind(for: day) == .writing,
+               "New-word memory starts translation preparation before spelling")
+        expect(MiniDailyAI.preparationKind(for: day, skipTranslation: true) == nil,
+               "The skip preference suppresses background writing")
+        let job = MiniAIStart(kind: .writing, dayId: day.id, groupId: groupId)
+        let restored = try JSONDecoder().decode(MiniAIStart.self, from: JSONEncoder().encode(job))
+        expect(restored.groupId == groupId && restored.requestId == job.requestId,
+               "A recovered request addresses the same group and job")
+        day.flow?.writingDrafts = [.init(id: UUID(), sentence: .init(word: word, english: "Where is my apple?", chinese: "我的苹果在哪？"),
+                                        direction: .englishToChinese, focusIds: [], createdAt: now)]
+        expect(MiniDailyAI.preparationKind(for: day) == nil && day.currentTranslation == nil,
+               "Buffered materials satisfy the background job without opening a question")
     }
 
     private func testWritingPromptsKeepSubmittedMaterial() throws {

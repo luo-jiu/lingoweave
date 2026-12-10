@@ -124,6 +124,10 @@ export const miniAudioPlaybackSchema = z
   })
   .strict();
 export type MiniAudioPlayback = z.infer<typeof miniAudioPlaybackSchema>;
+export const miniLocalAudioStartSchema = z
+  .object({ playback: miniAudioPlaybackSchema, occurredAt: at })
+  .strict();
+export type MiniLocalAudioStart = z.infer<typeof miniLocalAudioStartSchema>;
 export const miniAudioPlaybackStartSchema = z
   .object({
     requestId: uuid,

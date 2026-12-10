@@ -98,7 +98,13 @@ struct MiniPatternView: View {
                             exercise = true
                         }
                     }
-                }.disabled(busy)
+                }
+                .disabled(busy)
+                .overlay {
+                    if busy {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在检查句式练习")
+                    }
+                }
             } else if let batch {
                 Spacer()
                 Text(batch.batch.isEmpty ? "Level complete" : "Set complete")

@@ -356,12 +356,20 @@ struct MiniCardInteractionTests {
                          "Editing a correction preserves the input position and does not play audio")
             precondition(spelling.session.submitSpelling("still incorrect"))
             pump()
+            precondition(editor.string.isEmpty && spelling.session.lastSpellingAttempt?.answer == "still incorrect",
+                         "Starting a retry clears the editor and keeps the rejected answer in the learning record")
             precondition(field.isEnabled && field.textColor == .systemRed && editor.textColor == .systemRed,
                          "A submitted wrong correction appears red in the active editor")
             precondition(spellingFeedbackPixels(in: spellingWindow) != emptyFeedback,
                          "Another submitted wrong answer shows fresh feedback")
-            spelling.session.spellingDraft = "s"
+            precondition(coordinator.control(field, textView: editor, doCommandBy: returnKey))
             pump()
+            precondition(spelling.session.spellingAttempts.count == 3 && editor.string.isEmpty)
+            editor.insertText("s", replacementRange: NSRange(location: 0, length: 0))
+            pump()
+            precondition(editor.string == "s" && spelling.session.spellingDraft == "s"
+                         && spellingFeedbackPixels(in: spellingWindow) == emptyFeedback,
+                         "The first keystroke removes the reference and starts a fresh correction")
             spelling.session.spellingDraft = "still incorrect"
             pump()
             precondition(spellingFeedbackPixels(in: spellingWindow) == emptyFeedback)
@@ -397,8 +405,39 @@ struct MiniCardInteractionTests {
         testWindowCardWhileSaving()
         testResumingAnOldWindowChoice()
         testWrappedSpellingPrompt()
+        testRapidSpellingReturns()
         testLongReviewFitsPanel()
         print("Native card focus, spelling layout, compact review progress, audio layout and window transition tests passed.")
+    }
+
+    @MainActor
+    private static func testRapidSpellingReturns() {
+        let state = SpellingState()
+        let window = makeWindow()
+        window.contentView = NSHostingView(rootView: SpellingContent(state: state))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        state.session.spellingDraft = "where"
+        pump()
+        func sendReturn(repeated: Bool) {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                isARepeat: repeated, keyCode: 36) else { preconditionFailure("Could not create Return event") }
+            NSApp.postEvent(event, atStart: true)
+            guard let next = NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .default, dequeue: true),
+                  next.windowNumber == window.windowNumber else { preconditionFailure("Missing test Return event") }
+            NSApp.sendEvent(next)
+            pump(for: 0.03)
+        }
+        sendReturn(repeated: false)
+        precondition(state.session.spellingState == .readyToAdvance && state.session.spellingAttempts.count == 1)
+        sendReturn(repeated: true)
+        precondition(state.session.currentWord?.spelling == "where", "Holding Return must not advance an accepted answer")
+        sendReturn(repeated: false)
+        sendReturn(repeated: true)
+        precondition(state.session.currentWord?.spelling == "bag" && state.session.spellingState == .awaitingFirst &&
+                     state.session.spellingAttempts.count == 1, "A new press advances once without submitting a blank next answer")
     }
 
     @MainActor

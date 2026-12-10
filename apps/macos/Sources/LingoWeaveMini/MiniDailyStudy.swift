@@ -127,8 +127,10 @@ struct MiniTranslationAttempt: Codable, Equatable, Sendable, Identifiable {
     var latestID: UUID { revisions?.last?.id ?? id }
     var latestAnswer: String { revisions?.last?.answer ?? answer }
 
-    static func draftKey(taskId: String, revision: UUID? = nil) -> String {
-        "translation/" + taskId + (revision.map { "/revision/" + $0.uuidString.lowercased() } ?? "")
+    static func draftKey(taskId: String, revision: UUID? = nil, group: UUID? = nil) -> String {
+        let key = "translation/" + taskId
+        if let revision { return key + "/revision/" + revision.uuidString.lowercased() }
+        return key + (group.map { "/group/" + $0.uuidString.lowercased() } ?? "")
     }
 }
 
@@ -348,8 +350,15 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
             learning = MiniReviewSession(windowWords: flow.groupWords, seed: nextId)
             for word in flow.groupWords {
                 flow.translationWords.append(word)
-                directions.append(flow.translationWords.count.isMultiple(of: 2) ? .chineseToEnglish : .englishToChinese)
+                let direction: MiniTranslationDirection = flow.translationWords.count.isMultiple(of: 2) ? .chineseToEnglish : .englishToChinese
+                directions.append(direction)
+                if let draft = flow.writingDrafts?.first(where: { $0.sentence.word == word }) {
+                    if writingPrompts == nil { writingPrompts = [] }
+                    writingPrompts?.append(MiniWritingPrompt(id: draft.id, sentence: draft.sentence, direction: direction,
+                                                             focusIds: draft.focusIds, createdAt: draft.createdAt))
+                }
             }
+            flow.writingDrafts = nil
             learningStartedAt = learningStartedAt ?? at
         } else {
             window.selectNext(id: nextId, preferred: firstAdded, at: at)
@@ -440,6 +449,24 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
         return true
     }
 
+    var needsWritingPreparation: Bool {
+        guard writingRequired != false, writingMode == "prepared", !paused,
+              phase == .learning || phase == .translation else { return false }
+        let targets: [MiniWord]
+        let prepared: [MiniWritingPrompt]
+        if let flow, learning == nil {
+            guard !flow.goalReached else { return false }
+            let extra = max(0, flow.groupTarget - flow.groupWords.count - 1)
+            targets = flow.groupWords + flow.window.members.map(\.word) + flow.candidates.dropFirst(flow.candidateIndex).prefix(extra)
+            prepared = flow.writingDrafts ?? []
+        } else {
+            targets = flow?.groupWords ?? (reviewWords + learningWords)
+            prepared = writingPrompts ?? []
+        }
+        let ready = Set(prepared.map { MiniDailyWordKey($0.sentence.word) })
+        return targets.contains { !ready.contains(MiniDailyWordKey($0)) }
+    }
+
     var translationCount: Int {
         if let flow { return flow.translationWords.count }
         return writingRequired == false ? 0 : reviewWords.count + learningWords.count
@@ -449,7 +476,7 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
         translationTask(at: translationIndex)
     }
 
-    var translationGroupStart: Int { flow?.groups.reduce(0) { $0 + $1.words.count } ?? 0 }
+    var translationGroupStart: Int { flow?.groups.reduce(0) { $0 + $1.translationAttemptIds.count } ?? 0 }
 
     func translationPageIndex(selection: String?) -> Int {
         guard let selection, let suffix = selection.split(separator: "/").last, let index = Int(suffix),
@@ -769,8 +796,7 @@ struct MiniDailyStorage {
     private let directory: URL
 
     init(directory: URL? = nil) {
-        self.directory = directory ?? URL.applicationSupportDirectory
-            .appending(path: Bundle.main.bundleIdentifier ?? "com.lingoweave.mini", directoryHint: .isDirectory)
+        self.directory = directory ?? MiniApplicationSupport.directory
             .appending(path: "DailyStudy", directoryHint: .isDirectory)
     }
 

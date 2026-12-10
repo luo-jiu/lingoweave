@@ -20,7 +20,7 @@ pnpm dev
 
 浏览器打开 <http://127.0.0.1:5186>，服务默认位于 <http://127.0.0.1:4310>。根目录 `dev` 先构建共享契约，再启动契约监听、Vite 和 `tsx watch`。按 Ctrl+C 结束开发进程及其当前 Agent 任务。
 
-mini 优先的后续路线见 [mini 学习、AI 与语音方案](mini-ai-learning-plan.md)。mini 构建先生成 contracts/server，并封装固定 Node、生产依赖与服务资源。应用 `launch` 从包内相对路径确保本地 Node 服务就绪。开发版使用 `4311`，正式版使用 `4312`，现有网页服务仍用 `4310`；不同 mini 版本各自使用 bundle ID 对应的 `service/` 数据目录。AI 备课、写作、反馈与顾问均由 Node 任务入口管理，默认 `gpt-6.1-sol` / `xhigh`，执行前核对能力，不可用时保留选择并失败，不静默换模型或强度。启动、停止、凭据与迁移限制见 [mini 本地服务说明](macos-mini.md#本轮本地服务接入)，分步证据见其验收记录。
+在仓库根目录运行 `./apps/macos/build-app.sh --open` 会构建并打开 `~/Downloads/语织.app`。带阶段预览的 `--dev` 构建使用同一标识 `com.lingoweave.desktop`、数据目录和服务端口 `4313`。网页 D0 服务仍用 `4310`。AI 备课、写作、反馈与顾问由 Node 管理，默认 `gpt-6.1-sol` / `xhigh`。启动、停止、凭据与数据说明见[小窗本地服务](macos-mini.md#本轮本地服务接入)。
 
 mini 单次模型轮次等待上限为 6 分钟，与手工真实模型验收脚本一致；超时保留已提交结果，未完成内容可主动重试。该上限不改变网页 D0 的既有设置，也不保证模型每次都在上限内产出完整结果。
 
@@ -57,18 +57,18 @@ PORT=4311 LINGOWEAVE_API_URL=http://127.0.0.1:4311 pnpm dev
 
 ## 常用命令
 
-| 命令                                | 行为                                                                 |
-| ----------------------------------- | -------------------------------------------------------------------- |
-| `pnpm dev`                          | 启动前后端及共享契约监听                                             |
-| `pnpm dev:mini`                     | 构建并打开 mini 开发版及其本地服务                                   |
-| `pnpm typecheck`                    | 检查各包 TypeScript 类型                                             |
-| `pnpm lint`                         | 检查代码规范                                                         |
-| `pnpm format` / `pnpm format:check` | 格式化 / 只检查格式                                                  |
-| `pnpm test`                         | 运行前后端行为测试，不调用真实模型                                   |
-| `pnpm test:mini`                    | macOS 原生、客户端恢复与四条 Swift/HTTP 流程及学习/AI/音频库重开验证 |
-| `pnpm build`                        | 按依赖顺序生成契约、网页和服务产物                                   |
-| `pnpm check`                        | 运行格式、lint、类型、测试和构建检查                                 |
-| `pnpm start`                        | 以生产模式运行已构建的服务及网页                                     |
+| 命令                                | 行为                                                                |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| `pnpm dev`                          | 启动前后端及共享契约监听                                            |
+| `pnpm dev:mini`                     | 构建并打开 mini 开发版及其本地服务                                  |
+| `pnpm typecheck`                    | 检查各包 TypeScript 类型                                            |
+| `pnpm lint`                         | 检查代码规范                                                        |
+| `pnpm format` / `pnpm format:check` | 格式化 / 只检查格式                                                 |
+| `pnpm test`                         | 运行前后端行为测试，不调用真实模型                                  |
+| `pnpm test:mini`                    | macOS 原生、客户端恢复、Swift/HTTP 学习流程与学习/AI/音频库重开验证 |
+| `pnpm build`                        | 按依赖顺序生成契约、网页和服务产物                                  |
+| `pnpm check`                        | 运行格式、lint、类型、测试和构建检查                                |
+| `pnpm start`                        | 以生产模式运行已构建的服务及网页                                    |
 
 生产运行使用 `pnpm build` 后执行 `pnpm start`，打开 <http://127.0.0.1:4310>。修改源码后需重新构建；`start` 不监听源码。开发和生产默认共享数据目录，切换前先停掉原服务。
 
@@ -90,7 +90,7 @@ PORT=4311 LINGOWEAVE_API_URL=http://127.0.0.1:4311 pnpm dev
 
 服务应由自己的终端或 IDE Run 窗口管理，日志也在该窗口中查看；临时 Agent 执行会话不作为常驻服务管理器。后端是独立 Node.js 进程，不要求 Codex 桌面应用保持打开。当前 AI 备课使用本机 Codex CLI 及其已有登录状态；Codex 不可用时可以继续查看已保存材料，生成新材料会显示不可用或失败。
 
-以上进程管理方式指网页服务；mini 由应用启动脚本管理其本地服务，退出 mini 不关闭服务。开发版通过 `node scripts/mini-service.mjs --dev --stop` 正常停止，正式版去掉 `--dev`；下一次打开应用自动恢复。`service/` 内的 `token`、`process.json`、`service.log` 和数据库属于本机运行数据，不提交仓库。
+桌面应用由包内启动器管理本地服务。退出应用后，如需停止服务，在仓库根目录运行 `node scripts/mini-service.mjs --stop`。下次打开「语织」会重新启动服务。服务令牌、进程信息、日志和数据库保存在本机。
 
 ## 界面显示设置
 
@@ -120,7 +120,7 @@ mini 的学习模块单独保存为对应服务目录下的 `data/mini.sqlite`�
 
 mini 的 AI HTTP 接口集中在 `/api/mini/ai/`，与原生学习接口使用同一 Bearer 和 Origin 边界。MCP 临时凭据按任务开放四个基础工具；接入语音服务的顾问额外获得 `learning_get_audio` 与 `learning_generate_audio`，可查缓存及请求生成/单条重生成，任务入队和资产就绪分别返回。播放与开始回执由原生端提交。写入由 MiniStore 再校验版本、对象范围与白名单。原生只在活跃任务期间查询任务快照，不通过重复模型调用维持进度。学习历史支持分页；聊天快照当前只返回最近 200 条消息和 50 个任务，提示词只携带对应会话最近 12 条消息，没有自动长期摘要或向量检索。
 
-`pnpm test:mini` 先构建契约和服务，再由 `scripts/test-mini-service.mjs` 启动隔离临时数据与随机端口，验证四条 Swift → HTTP → SQLite 流程，分别覆盖完整学习与导入、保留旧组并另做只复习组、顾问至定性反馈的四类任务，以及音频生成/缓存/授权/开始回执。第三条使用受控文字运行时，第四条使用受控 TTS 与播放器，均经真实 HTTP 保存业务结果。运行器关闭、重开四个学习库、一个 AI 库和一个音频库，逐字段核对快照。最新已通过 47 项原生与客户端测试和四条 HTTP 流程，测试使用隔离数据。真实模型生成与扬声器播放需分别验收。
+`pnpm test:mini` 通过临时数据与独立端口验证 Swift → HTTP → SQLite 的学习、词卡、AI、语音与恢复流程，再关闭并重开数据库核对。模型与播放器使用受控运行时。构建后的应用包另用 `./apps/macos/test-app.sh [应用包路径]` 验证。要手动启动隔离实例，显式指定 `LINGOWEAVE_DESKTOP_DIR` 为临时目录、`LINGOWEAVE_DESKTOP_PORT` 为可用端口。仅改变构建产物位置或启用 `--dev`，正常学习仍会连接默认数据。
 
 真实模型验收脚本为 `scripts/test-mini-ai-live.mjs`，须在构建后手动执行，会使用已有 Codex 登录和所选模型的实际调用额度，不纳入 `pnpm check`。默认依次验证顾问、备课、写作和反馈四类任务：
 

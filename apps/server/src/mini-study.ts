@@ -26,7 +26,9 @@ import {
   makeMiniFlow,
   makeMiniWindow,
   miniPreparationWords,
+  miniWritingPreparation,
   miniWritingWords,
+  skipMiniFlowTranslation,
   validateMiniFlowDay,
   validateMiniWindow,
 } from './mini-flow.js';
@@ -34,6 +36,7 @@ import type { MiniFlowOptions } from './mini-flow.js';
 export {
   currentMiniWindow,
   miniPreparationWords,
+  miniWritingPreparation,
   miniWritingWords,
   resumeMiniFlow,
   miniFlowCompletedToday,
@@ -320,6 +323,7 @@ function advanceJudgment(
   markWrong: boolean,
   at: number,
   replay?: MiniReviewSession['spellingRounds'],
+  seed?: string,
 ) {
   const event = pendingJudgment(session);
   const word = session.queue[0];
@@ -342,20 +346,21 @@ function advanceJudgment(
   ) {
     (session.relearningWords ??= []).push(word);
   }
-  if (session.queue.length === 0) finishMiniJudgments(session, at, replay);
+  if (session.queue.length === 0) finishMiniJudgments(session, at, replay, seed);
 }
 
 export function finishMiniJudgments(
   session: MiniReviewSession,
   at: number,
   replay?: MiniReviewSession['spellingRounds'],
+  seed?: string,
 ) {
   check(session.phase === 'judgment' && session.queue.length === 0);
   if (session.spellingPolicy === 'retry-errors-v2' && session.relearningWords?.length) {
-    session.relearning = makeMiniWindow(session.relearningWords, at);
+    session.relearning = makeMiniWindow(session.relearningWords, at, seed);
     return;
   }
-  startSpellingRound(session, session.words, 1, replay);
+  startSpellingRound(session, session.words, 1, replay, seed);
   session.spellingPromptAt = at;
 }
 function submitSpelling(
@@ -413,7 +418,11 @@ function submitSpelling(
     session.spellingState = 'skipped';
   } else session.spellingState = correct ? 'readyToAdvance' : 'correcting';
 }
-function advanceSpelling(session: MiniReviewSession, replay?: MiniReviewSession['spellingRounds']) {
+function advanceSpelling(
+  session: MiniReviewSession,
+  replay?: MiniReviewSession['spellingRounds'],
+  seed?: string,
+) {
   const attempt = lastSpelling(session);
   check(
     session.phase === 'spelling' &&
@@ -470,7 +479,7 @@ function advanceSpelling(session: MiniReviewSession, replay?: MiniReviewSession[
         item.kind === 'first' && item.encounter === attempt.encounter && sameWord(item.word, next),
     )
   )
-    startSpellingRound(session, session.queue, attempt.encounter + 1, replay);
+    startSpellingRound(session, session.queue, attempt.encounter + 1, replay, seed);
 }
 export function currentTranslation(day: MiniDay): MiniTranslationTask | undefined {
   if (day.phase !== 'translation') return undefined;
@@ -927,9 +936,15 @@ export function applyMiniAction(
       return;
     }
     if (action.type === 'publish_writing') {
-      check(day.phase !== 'finished' && day.writingRequired !== false);
-      const targets = miniWritingWords(day);
-      const prompts = day.writingPrompts ?? [];
+      check(
+        day.phase !== 'finished' &&
+          day.writingRequired !== false &&
+          (!state.planning.longTerm.skipTranslation || day.phase === 'translation'),
+      );
+      const preparation = miniWritingPreparation(day);
+      const isDraft = !!day.flow && !day.learning;
+      if (isDraft) check(day.phase === 'learning' && !day.flow?.goalReached);
+      const { words: targets, directions, prompts } = preparation;
       const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase();
       check(
         new Set(action.prompts.map((item) => item.id)).size === action.prompts.length &&
@@ -943,8 +958,11 @@ export function applyMiniAction(
           sameWord(sentence.word, item.sentence.word),
         );
         check(
-          index >= day.translationIndex &&
-            day.directions[index] === item.direction &&
+          index >= 0 &&
+            (isDraft ||
+              miniWritingWords(day).findIndex((word) => sameWord(word, item.sentence.word)) >=
+                day.translationIndex) &&
+            directions[index] === item.direction &&
             !prompts.some(
               (prompt) =>
                 prompt.id === item.id || sameWord(prompt.sentence.word, item.sentence.word),
@@ -963,10 +981,10 @@ export function applyMiniAction(
         );
         validateMiniWritingLinks(state, item.focusIds, item.sentence.word);
       }
-      day.writingPrompts = [
-        ...prompts,
-        ...action.prompts.map((item) => ({ ...item, createdAt: at })),
-      ];
+      const material = action.prompts.map((item) => ({ ...item, createdAt: at }));
+      if (!material.length) return;
+      if (day.flow && isDraft) (day.flow.writingDrafts ??= []).push(...material);
+      else (day.writingPrompts ??= []).push(...material);
       return;
     }
     if (action.type === 'record_feedback' || action.type === 'qualitative_feedback') {
@@ -1128,9 +1146,16 @@ export function applyMiniAction(
         day.studiedWords.push({ word: action.word, at });
         return;
       }
+      case 'skip_group_translation':
+        skipMiniFlowTranslation(day, action.groupId, at);
+        return;
       case 'complete_learning':
         if (day.flow) {
           check(day.phase === 'learning' && day.learning?.phase === 'finished');
+          if (state.planning.longTerm.skipTranslation && !day.paused) {
+            skipMiniFlowTranslation(day, day.flow.groupId, at);
+            return;
+          }
           day.learningFinishedAt = at;
           beginTranslation(day, at);
           return;
@@ -1266,7 +1291,7 @@ export function applyMiniAction(
       return;
     case 'advance_judgment':
       check(sameWord(session.queue[0], action.word));
-      advanceJudgment(session, action.markWrong, at);
+      advanceJudgment(session, action.markWrong, at, undefined, requestId);
       return;
     case 'spelling_draft':
       check(session.phase === 'spelling' && sameWord(session.queue[0], action.word));
@@ -1322,13 +1347,13 @@ export function applyMiniAction(
           (action.advanceOnCorrect && session.spellingPolicy !== 'retry-errors-v2')) &&
         session.spellingState === 'readyToAdvance'
       )
-        advanceSpelling(session);
+        advanceSpelling(session, undefined, requestId);
       else if (session.spellingState === 'skipped' && session.spellingPolicy !== 'retry-errors-v2')
-        advanceSpelling(session);
+        advanceSpelling(session, undefined, requestId);
       return;
     case 'advance_spelling':
       check(sameWord(session.queue[0], action.word));
-      advanceSpelling(session);
+      advanceSpelling(session, undefined, requestId);
       return;
     default:
       invalid();
@@ -1504,6 +1529,24 @@ export function validateMiniFacts(snapshot: MiniSnapshot): void {
     if (day.flow) {
       validateMiniFlowDay(day, validSession);
       check(new Set(words.map(wordKey)).size === words.length, '每日目标包含重复词。');
+      const drafts = day.flow.writingDrafts ?? [];
+      const draftWords = new Set(drafts.map((item) => wordKey(item.sentence.word)));
+      check(
+        draftWords.size === drafts.length && (!drafts.length || !day.learning),
+        '候选翻译材料无效。',
+      );
+      for (const draft of drafts) {
+        check(
+          !materialIds.has(draft.id) &&
+            day.flow.candidates.some((word) => sameWord(word, draft.sentence.word)) &&
+            draft.sentence.english.trim().length > 0 &&
+            draft.sentence.chinese.trim().length > 0 &&
+            new Set(draft.focusIds).size === draft.focusIds.length &&
+            draft.focusIds.every((id) => stateFocusExists(snapshot, id, draft.sentence.word)),
+          '候选翻译材料关联无效。',
+        );
+        materialIds.add(draft.id);
+      }
       const targets = miniWritingWords(day);
       const prompts = day.writingPrompts ?? [];
       check(

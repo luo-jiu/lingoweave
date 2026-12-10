@@ -3,15 +3,13 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cp, lstat, mkdtemp, readFile, readdir, readlink, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const application = resolve(
-  process.argv[2] ?? join(root, 'apps/macos/dist/LingoWeave Mini Dev.app'),
-);
+const application = resolve(process.argv[2] ?? join(homedir(), 'Downloads/语织.app'));
 if (process.platform !== 'darwin' || process.argv.length > 3)
   throw new Error('Usage on macOS: node scripts/test-mini-bundle.mjs [/absolute/mini.app]');
 const temporary = await realpath(await mkdtemp(join(tmpdir(), 'lingoweave-bundle-')));

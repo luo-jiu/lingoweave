@@ -9,6 +9,7 @@ struct MiniHomeView: View {
     var preview = false
     var context: MiniPlanContext? = nil
     var saving = false
+    var retryRead: (() -> Void)? = nil
     var startExtraGroup: ((String) -> Void)? = nil
     var openPlan: (() -> Void)? = nil
     var deckName = "自定义词表"
@@ -171,10 +172,13 @@ struct MiniHomeView: View {
                    let reason = context.blockedReason {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                 }
-            } else if let error {
-                Text(error).font(.caption).foregroundStyle(.secondary)
-            } else if ledger == nil {
+            } else if error == nil, ledger == nil {
                 ProgressView("读取本机学习记录…").controlSize(.small)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("homeConnectionError")
+                    .accessibilityAddTraits(.updatesFrequently)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -284,7 +288,11 @@ struct MiniHomeView: View {
 
     @ViewBuilder
     private var homeActions: some View {
-        if let context {
+        if error != nil, let retryRead {
+            Button("重试读取", action: retryRead)
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("homeRetryConnection")
+        } else if let context {
             let reviewReady = legacyReview != nil || context.reviewAvailable
             let reviewTitle = legacyReview.map { "继续复习 \($0.totalCount)" } ?? "待复习 \(context.dueCount)"
             HStack(spacing: 10) {
@@ -320,7 +328,7 @@ struct MiniHomeView: View {
         } else if error != nil {
             Button("重试读取") { start(.learn) }
                 .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("startDailyStudy")
+                .accessibilityIdentifier("homeRetryConnection")
         }
     }
 

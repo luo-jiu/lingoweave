@@ -20,7 +20,7 @@ protocol MiniAudioPlaying: AnyObject {
 }
 
 @MainActor
-final class MiniAudioPlayer: MiniAudioPlaying {
+final class MiniAudioPlayer: NSObject, MiniAudioPlaying {
     var onFinish: ((Bool) -> Void)?
     private var level: Double = 1
     private var generation: UUID?
@@ -31,11 +31,18 @@ final class MiniAudioPlayer: MiniAudioPlaying {
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0
     ))
     private var format: AVAudioFormat?
+    private let idleDuration: Duration
+    private var idleTask: Task<Void, Never>?
+    private var playbackBeganAt: ContinuousClock.Instant?
 
-    init(engine: AVAudioEngine = AVAudioEngine()) {
+    init(engine: AVAudioEngine = AVAudioEngine(), idleDuration: Duration = .seconds(8)) {
         self.engine = engine
+        self.idleDuration = idleDuration
+        super.init()
         engine.attach(node)
         engine.attach(limiter)
+        NotificationCenter.default.addObserver(self, selector: #selector(configurationChanged),
+                                              name: .AVAudioEngineConfigurationChange, object: engine)
     }
 
     func setVolume(_ volume: Double) {
@@ -58,17 +65,27 @@ final class MiniAudioPlayer: MiniAudioPlaying {
 
     func play(_ buffer: AVAudioPCMBuffer) throws -> Bool {
         guard buffer.frameLength > 0, buffer.format.isStandard else { throw MiniAudioFailure.playback }
-        stop()
+        idleTask?.cancel()
+        idleTask = nil
+        stopBuffer()
         if format != buffer.format {
+            if engine.isRunning { engine.stop() }
             engine.connect(node, to: limiter, format: buffer.format)
             engine.connect(limiter, to: engine.mainMixerNode, format: buffer.format)
             format = buffer.format
         }
-        engine.prepare()
-        try engine.start()
+        if !engine.isRunning {
+            engine.prepare()
+            do { try engine.start() }
+            catch {
+                engine.stop()
+                throw error
+            }
+        }
         applyVolume()
         let id = UUID()
         generation = id
+        playbackBeganAt = .now
         node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.generation == id else { return }
@@ -81,9 +98,41 @@ final class MiniAudioPlayer: MiniAudioPlaying {
     }
 
     func stop() {
+        stopBuffer()
+        guard engine.isRunning, idleTask == nil else { return }
+        let duration = idleDuration
+        idleTask = Task { [weak self] in
+            do { try await Task.sleep(for: duration) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.generation == nil else { return }
+            self.idleTask = nil
+            self.engine.stop()
+        }
+    }
+
+    private func stopBuffer() {
         generation = nil
+        playbackBeganAt = nil
         if format != nil { node.stop() }
-        if engine.isRunning { engine.stop() }
+    }
+
+    // Hardware changes stop and uninitialize the engine. Never continue the old
+    // sequence; the next play reconnects the graph and starts the new output route.
+    @objc nonisolated private func configurationChanged() {
+        let observedAt = ContinuousClock.now
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // The notification may have been delivered before a later play already
+            // recovered the output. Do not interrupt that newer clip.
+            if let began = self.playbackBeganAt, began > observedAt, self.engine.isRunning { return }
+            let interrupted = self.generation != nil
+            self.idleTask?.cancel()
+            self.idleTask = nil
+            self.stopBuffer()
+            self.engine.stop()
+            self.format = nil
+            if interrupted { self.onFinish?(false) }
+        }
     }
 
     // The service validates 24 kHz, mono, signed 16-bit PCM. WAV metadata chunks and

@@ -4,7 +4,7 @@ import { LearningError } from './learning-store.js';
 
 type RoundOrders = NonNullable<MiniReviewSession['spellingRounds']>;
 
-// The window's last input already has a random UUID. Using its first 32 bits
+// The transition's last input already has a random UUID. Using its first 32 bits
 // lets the native card display the same first spelling prompt before the receipt.
 function seededIndex(seed: string) {
   let state = Number.parseInt(seed.slice(0, 8), 16) || 1;

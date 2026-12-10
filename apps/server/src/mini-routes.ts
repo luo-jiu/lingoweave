@@ -9,6 +9,7 @@ import {
   miniAiClearSchema,
   miniAudioRequestSchema,
   miniAudioPlaybackSchema,
+  miniLocalAudioStartSchema,
   miniAudioPlaybackStartSchema,
   miniVocabularyImportSchema,
   miniVocabularyActivateSchema,
@@ -168,6 +169,9 @@ export function registerMiniRoutes(app: FastifyInstance, options: MiniRouteOptio
       mini.post('/api/mini/audio/playback/started', async (request) =>
         audio.started(miniAudioPlaybackStartSchema.parse(request.body)),
       );
+      mini.post('/api/mini/audio/playback/observed', async (request) =>
+        audio.reportLocalStart(miniLocalAudioStartSchema.parse(request.body)),
+      );
     }
     if (vocabulary) {
       mini.get('/api/mini/vocabulary/catalog', async () => vocabulary.snapshot());
@@ -229,10 +233,20 @@ export function registerMiniRoutes(app: FastifyInstance, options: MiniRouteOptio
       store.importLegacy(miniImportSchema.parse(request.body)),
     );
     mini.post('/api/mini/commands', async (request) => {
-      const saved = store.command(miniCommandSchema.parse(withoutMiniPlanMinutes(request.body)));
+      const command = miniCommandSchema.parse(withoutMiniPlanMinutes(request.body));
+      const saved = store.command(command);
       // The learning transaction already contains the durable assessment outbox.
       // A wake-up failure must not turn an acknowledged learner action into a failure.
       try {
+        if (
+          [
+            'set_long_term_plan',
+            'skip_group_translation',
+            'advance_translation',
+            'complete_learning',
+          ].includes(command.action.type)
+        )
+          ai?.cancelObsoleteWriting();
         assessment?.wake();
       } catch {
         request.log.error('Background assessment wake-up failed');

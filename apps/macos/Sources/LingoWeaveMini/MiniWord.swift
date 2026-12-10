@@ -1,5 +1,15 @@
 import Foundation
 
+enum MiniApplicationSupport {
+    static var directory: URL {
+        if let root = ProcessInfo.processInfo.environment["LINGOWEAVE_DESKTOP_DIR"] {
+            return URL(fileURLWithPath: root, isDirectory: true)
+        }
+        let identifier = "com.lingoweave.desktop"
+        return URL.applicationSupportDirectory.appending(path: identifier, directoryHint: .isDirectory)
+    }
+}
+
 struct MiniWord: Codable, Hashable, Sendable {
     let spelling: String
     let meaning: String

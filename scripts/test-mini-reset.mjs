@@ -19,8 +19,7 @@ import test from 'node:test';
 import { MiniVocabularyStore } from '../apps/server/dist/mini-vocabulary-store.js';
 import { resetStudyData, validateResetPaths } from './mini-reset.mjs';
 
-const release = 'com.lingoweave.mini';
-const dev = 'com.lingoweave.mini.dev';
+const release = 'com.lingoweave.desktop';
 
 async function fixture(t, bundle = release) {
   const temporary = await realpath(await mkdtemp(join(tmpdir(), 'lingoweave-reset-test-')));
@@ -94,89 +93,83 @@ function seedVocabulary(filename) {
   }
 }
 
-for (const bundle of [release, dev]) {
-  test('resets only ' + bundle + ' and keeps imported books and their sources', async (t) => {
-    const f = await fixture(t, bundle);
-    const vocabulary = join(f.data, 'mini-vocabulary.sqlite');
-    const books = seedVocabulary(vocabulary);
-    const preserved = [
-      join(f.data, 'materials/sources/test-book.txt'),
-      join(f.data, 'materials/catalog.json'),
-      join(f.data, 'vocabulary/sources/test-license.txt'),
-      join(f.data, 'my-manual-import.txt'),
-      join(f.profile, 'unrecognized-user-file.txt'),
-      join(f.profile, 'service/process.json'),
-      join(f.profile, 'service/start.lock/owner'),
-      join(
-        f.library,
-        'Application Support',
-        bundle === release ? dev : release,
-        'service/data/mini.sqlite',
-      ),
-      join(f.temporary, 'sdks/test-model.bin'),
-    ];
-    const erased = [
-      join(f.profile, 'service/service.log'),
-      join(f.library, 'Caches', bundle, 'cache.db'),
-      join(f.library, 'HTTPStorages', bundle, 'http.sqlite'),
-      join(f.library, 'HTTPStorages', bundle + '.binarycookies'),
-      join(f.library, 'Saved Application State', bundle + '.savedState', 'state.data'),
-      ...[
-        'mini.sqlite',
-        'mini.sqlite-wal',
-        'mini.sqlite-shm',
-        'mini-ai.sqlite',
-        'mini-audio.sqlite',
-        'lingoweave.sqlite',
-        'audio/example.wav',
-        'agent-workspace/private.txt',
-        'mini-agent-workspace/private.txt',
-        'mini-assessment-workspace/private.txt',
-      ].map((name) => join(f.data, name)),
-      ...[
-        'DailyStudy/ledger.json',
-        'Review/History/old.json',
-        'StudyChat.json',
-        'migration-backup/chat-import-request.json',
-        'service-client/pending-command.json',
-        'service-client/chat-drafts.json',
-      ].map((name) => join(f.profile, name)),
-    ];
-    for (const p of [...preserved, ...erased]) await stamp(p);
-    const external = preserved.at(-1);
-    await symlink(external, join(f.data, 'audio/linked.wav'));
-    await f.reset();
-    assert.equal(f.preferencesResets(), 1);
-    for (const p of preserved) assert.equal(await readFile(p, 'utf8'), 'test evidence', p);
-    for (const p of erased) await missing(p);
-    const reopened = new MiniVocabularyStore(vocabulary);
-    try {
-      const snapshot = reopened.snapshot();
-      assert.deepEqual(snapshot.books, books.books);
-      assert.deepEqual(snapshot.sources, books.sources);
-      assert.equal(snapshot.activeDeckId, null);
-      assert.equal(snapshot.activeOrder, 'random');
-      const active = reopened.activate({
-        requestId: randomUUID(),
-        expectedRevision: snapshot.revision,
-        deckId: 'book-book-a1',
-      });
-      assert.deepEqual(
-        active.activeWords.map((word) => word.spelling),
-        ['book'],
-      );
-    } finally {
-      reopened.close();
-    }
-    await f.reset();
-    const db = new DatabaseSync(vocabulary, { readOnly: true });
-    try {
-      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vocabulary_requests').get().n, 0);
-    } finally {
-      db.close();
-    }
-  });
-}
+test('resets only the app profile and keeps imported books and their sources', async (t) => {
+  const f = await fixture(t);
+  const vocabulary = join(f.data, 'mini-vocabulary.sqlite');
+  const books = seedVocabulary(vocabulary);
+  const preserved = [
+    join(f.data, 'materials/sources/test-book.txt'),
+    join(f.data, 'materials/catalog.json'),
+    join(f.data, 'vocabulary/sources/test-license.txt'),
+    join(f.data, 'my-manual-import.txt'),
+    join(f.profile, 'unrecognized-user-file.txt'),
+    join(f.profile, 'service/process.json'),
+    join(f.profile, 'service/start.lock/owner'),
+    join(f.library, 'Application Support', 'other-profile', 'service/data/mini.sqlite'),
+    join(f.temporary, 'sdks/test-model.bin'),
+  ];
+  const erased = [
+    join(f.profile, 'service/service.log'),
+    join(f.library, 'Caches', release, 'cache.db'),
+    join(f.library, 'HTTPStorages', release, 'http.sqlite'),
+    join(f.library, 'HTTPStorages', release + '.binarycookies'),
+    join(f.library, 'Saved Application State', release + '.savedState', 'state.data'),
+    ...[
+      'mini.sqlite',
+      'mini.sqlite-wal',
+      'mini.sqlite-shm',
+      'mini-ai.sqlite',
+      'mini-audio.sqlite',
+      'lingoweave.sqlite',
+      'audio/example.wav',
+      'retired-files/archived-example.wav',
+      'agent-workspace/private.txt',
+      'mini-agent-workspace/private.txt',
+      'mini-assessment-workspace/private.txt',
+    ].map((name) => join(f.data, name)),
+    ...[
+      'DailyStudy/ledger.json',
+      'Review/History/old.json',
+      'StudyChat.json',
+      'migration-backup/chat-import-request.json',
+      'service-client/pending-command.json',
+      'service-client/chat-drafts.json',
+    ].map((name) => join(f.profile, name)),
+  ];
+  for (const p of [...preserved, ...erased]) await stamp(p);
+  const external = preserved.at(-1);
+  await symlink(external, join(f.data, 'audio/linked.wav'));
+  await f.reset();
+  assert.equal(f.preferencesResets(), 1);
+  for (const p of preserved) assert.equal(await readFile(p, 'utf8'), 'test evidence', p);
+  for (const p of erased) await missing(p);
+  const reopened = new MiniVocabularyStore(vocabulary);
+  try {
+    const snapshot = reopened.snapshot();
+    assert.deepEqual(snapshot.books, books.books);
+    assert.deepEqual(snapshot.sources, books.sources);
+    assert.equal(snapshot.activeDeckId, null);
+    assert.equal(snapshot.activeOrder, 'random');
+    const active = reopened.activate({
+      requestId: randomUUID(),
+      expectedRevision: snapshot.revision,
+      deckId: 'book-book-a1',
+    });
+    assert.deepEqual(
+      active.activeWords.map((word) => word.spelling),
+      ['book'],
+    );
+  } finally {
+    reopened.close();
+  }
+  await f.reset();
+  const db = new DatabaseSync(vocabulary, { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vocabulary_requests').get().n, 0);
+  } finally {
+    db.close();
+  }
+});
 
 test('preserves a committed vocabulary change present only in its WAL', async (t) => {
   const f = await fixture(t);

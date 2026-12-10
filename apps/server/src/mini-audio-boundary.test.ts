@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
+  miniAudioPlaybackReceiptSchema,
   miniAudioRequestSchema,
   miniCommandSchema,
   miniSentenceSchema,
@@ -777,6 +778,54 @@ test('v2 real automatic word audio before a clear judgment preserves meaning Goo
   assert.equal(events.find((event) => event.evidence === 'self_report')?.meaning, 'Good');
   assert.equal(events.find((event) => event.id.endsWith('/spelling'))?.spelling, null);
   assert.equal(data.day().review?.spellingAttempts[0]?.lastPotentialHelpAt, exposure?.at);
+});
+
+test('local playback reports the original start time and help exactly once after the network returns', async (t) => {
+  const data = await fixture(t);
+  data.begin();
+  const asset = await data.ready({ kind: 'word', word: apple });
+  const input = {
+    playback: {
+      requestId: randomUUID(),
+      visitId: randomUUID(),
+      assetId: asset.id,
+      mode: 'automatic' as const,
+      context: { target: 'daily' as const, dayId: data.day().id, session: 'learning' as const },
+    },
+    occurredAt: swiftTime(data.now()),
+  };
+  data.setDate('2026-11-16T04:03:00Z');
+  const response = await data.http().inject({
+    method: 'POST',
+    url: '/api/mini/audio/playback/observed',
+    headers: { authorization: 'Bearer ' + 'a'.repeat(64) },
+    payload: input,
+  });
+  assert.equal(response.statusCode, 200);
+  const receipt = miniAudioPlaybackReceiptSchema.parse(response.json());
+  assert.equal(receipt.status, 'started');
+  assert.equal(receipt.startedAt, input.occurredAt);
+  assert.equal(data.study.snapshot().teaching.exposures.at(-1)?.at, input.occurredAt);
+  const revision = data.study.snapshot().revision;
+  assert.deepEqual(data.service.reportLocalStart(input), receipt);
+  assert.equal(data.study.snapshot().revision, revision);
+  assert.throws(
+    () => data.service.reportLocalStart({ ...input, occurredAt: input.occurredAt + 1 }),
+    hasCode('REQUEST_CONFLICT'),
+  );
+  const stale = {
+    ...input,
+    playback: {
+      ...input.playback,
+      requestId: randomUUID(),
+      context: { ...input.playback.context, dayId: 'closed-group' },
+    },
+  };
+  const detached = data.service.reportLocalStart(stale);
+  assert.equal(detached.startedAt, input.occurredAt);
+  assert.equal(detached.learningRevision, null);
+  assert.deepEqual(data.service.reportLocalStart(stale), detached);
+  assert.equal(data.study.snapshot().revision, revision);
 });
 
 test('play authorization and actual started receipts are separate, immutable and case-insensitive', async (t) => {

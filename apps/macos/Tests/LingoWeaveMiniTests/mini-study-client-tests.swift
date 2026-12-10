@@ -9,6 +9,7 @@ struct MiniStudyClientTests {
         try tests.testPendingCommandRecovery()
         try tests.testImmediateReviewInputs()
         try tests.testAutomaticSpellingProjection()
+        try tests.testVersionedReviewBoundaryProjection()
         try tests.testQueuedMemoryWindowFeedback()
         try await tests.testSlowReviewJournal()
         try tests.testBrowseViewportRecovery()
@@ -22,7 +23,7 @@ struct MiniStudyClientTests {
         try tests.testAssessmentAuditDecodesWithoutInventingScores()
         try tests.testDailyTranslationCommentary()
         try tests.testAssessmentRebaseRequiresAnExactAppendOnlyChangeChain()
-        print("18 mini service client recovery and translation review tests passed.")
+        print("19 mini service client recovery and translation review tests passed.")
         let environment = ProcessInfo.processInfo.environment
         if let address = environment["MINI_TEST_SERVICE_URL"], let url = URL(string: address),
            let token = environment["MINI_TEST_TOKEN_PATH"] {
@@ -176,8 +177,11 @@ struct MiniStudyClientTests {
     }
 
     private func testAutomaticSpellingProjection() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
         let words = [word, MiniWord(spelling: "bag", meaning: "袋子")]
         var displayed = MiniReviewSession(windowWords: words, seed: UUID())
+        let initial = displayed
         guard let first = displayed.currentWord, let second = words.first(where: { $0 != first }) else {
             preconditionFailure("Missing spelling queue")
         }
@@ -204,9 +208,116 @@ struct MiniStudyClientTests {
                displayed.spellingAttempts.map(\.correct) == [false, true],
                "A correct correction advances immediately to the already assigned card and retains both attempts")
         let boundary = input(second.spelling)
-        expect(boundary.present(in: &displayed) && displayed.currentWord == second &&
-               displayed.spellingState == .readyToAdvance,
-               "The shuffle at the next spelling round waits for the service receipt")
+        expect(boundary.present(in: &displayed) && displayed.currentWord == first &&
+               displayed.spellingState == .awaitingFirst && displayed.currentSpellingRound == 2,
+               "The final correct answer projects the next error-only round from its input identity")
+        let completion = input(first.spelling)
+        expect(completion.present(in: &displayed) && displayed.phase == .finished && displayed.currentWord == nil,
+               "The final retry completes immediately without waiting for its receipt")
+        let client = MiniStudyClient(legacyDirectory: root)
+        try client.saveReviewInputs([wrong, restored, boundary, completion])
+        let recovered = try MiniStudyClient(legacyDirectory: root).pendingReviewInputs()
+        var acknowledged = initial
+        expect(wrong.present(in: &acknowledged), "The service receipt confirms the original first miss")
+        for queued in recovered.dropFirst() { queued.present(in: &acknowledged) }
+        expect(acknowledged == displayed && acknowledged.spellingAttempts.count == 4,
+               "Journal recovery preserves both spelling boundaries after an acknowledged prefix")
+    }
+
+    private func testVersionedReviewBoundaryProjection() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let at = Date(timeIntervalSinceReferenceDate: 812_345_678)
+        let book = MiniWord(spelling: "book", meaning: "书")
+        func fixture(_ words: [MiniWord]) throws -> MiniDailyDay {
+            var ledger = MiniDailyLedger()
+            let initial = ledger.beginOrResume(deck: words, at: at)
+            guard var session = try JSONSerialization.jsonObject(with: JSONEncoder().encode(MiniReviewSession(words: words))) as? [String: Any],
+                  var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(initial)) as? [String: Any] else {
+                preconditionFailure("Expected Codable review fixture objects")
+            }
+            session["spellingPolicy"] = "retry-errors-v2"
+            session["relearningWords"] = []
+            object["phase"] = "review"
+            object["reviewWords"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(words))
+            object["learningWords"] = []
+            object["review"] = session
+            object.removeValue(forKey: "learning")
+            var day = try JSONDecoder().decode(MiniDailyDay.self, from: JSONSerialization.data(withJSONObject: object))
+            let window = MiniMemoryWindow(version: "interleaved-v2", size: 5, gap: 3, members: [],
+                                          visit: nil, events: [], sequence: 0, forceUnseen: false)
+            day.flow = MiniLearningFlow(version: "sliding-window-v2", targetDate: day.id, dailyNewGoal: 10,
+                                       completedBeforeRun: 0, groupSize: 10, candidates: [], candidateIndex: 0,
+                                       window: window, groupId: UUID(), groupIndex: 1, groupStartedAt: at,
+                                       groupTarget: 0, groupWords: [], translationWords: [], groups: [],
+                                       completed: [], goalReached: false)
+            return day
+        }
+        func input(_ kind: MiniStudyAction.Kind, day: MiniDailyDay,
+                   judgment: MiniReviewJudgment? = nil) -> MiniReviewInput {
+            guard let session = day.review else { preconditionFailure("Expected versioned review") }
+            var action = MiniStudyAction(type: kind, target: .daily, dayId: day.id,
+                                         session: .review, word: session.currentWord)
+            action.judgment = judgment
+            guard let input = MiniReviewInput(action: action, session: session, at: at) else {
+                preconditionFailure("Expected review input at the current prompt")
+            }
+            return input
+        }
+        var clear = try fixture([word, book])
+        for _ in 0..<2 {
+            input(.chooseJudgment, day: clear, judgment: .clear).present(in: &clear)
+            let advance = input(.advanceJudgment, day: clear)
+            let before = clear
+            advance.present(in: &clear)
+            if clear.review?.phase == .spelling {
+                guard var expected = before.review else { preconditionFailure("Expected final judgment") }
+                expect(expected.advanceJudgment(at: at, seed: advance.id), "Expected seeded first spelling")
+                expect(clear.review == expected && clear.review?.spellingRounds?.first?.round == 1,
+                       "The final judgment displays the exact seeded first spelling round before saving")
+                expect(before.review?.phase == .judgment && before.review?.currentJudgment == .clear,
+                       "Projection retains the acknowledged judgment snapshot")
+            }
+        }
+        expect(clear.review?.phase == .spelling && clear.review?.spellingAttempts.isEmpty == true,
+               "Completing all clear judgments reaches spelling without inventing an answer")
+        var forgotten = try fixture([word])
+        var pending: [MiniReviewInput] = []
+        for _ in 0..<3 {
+            let choose = input(.chooseJudgment, day: forgotten, judgment: .forgotten)
+            pending.append(choose)
+            choose.present(in: &forgotten)
+            let advance = input(.advanceJudgment, day: forgotten)
+            pending.append(advance)
+            advance.present(in: &forgotten)
+        }
+        guard let final = pending.last, let visit = forgotten.memoryWindow?.visit else {
+            preconditionFailure("The third forgotten judgment must immediately open relearning")
+        }
+        expect(visit.id == final.id && visit.word == word && visit.stage == 0,
+               "The final judgment input identity names the immediate relearning visit")
+        let nextAction = MiniStudyAction.window(.windowAdvance, dayId: forgotten.id, session: .review,
+                                               visit: visit, draft: "original draft")
+        var remembered = nextAction
+        remembered.remembered = true
+        guard let next = MiniReviewInput(action: remembered, visit: visit, at: at) else {
+            preconditionFailure("Expected input for the projected relearning card")
+        }
+        var projectedLedger = MiniDailyLedger()
+        projectedLedger.days = [forgotten]
+        expect(next.matches(try rebaseSnapshot(ledger: projectedLedger, revision: 7)),
+               "An immediate relearning action matches the visit the service will acknowledge")
+        pending.append(next)
+        let client = MiniStudyClient(legacyDirectory: root)
+        try client.saveReviewInputs(pending)
+        let recovered = try MiniStudyClient(legacyDirectory: root).pendingReviewInputs()
+        var afterReceipt = try fixture([word])
+        recovered.first?.present(in: &afterReceipt)
+        for queued in recovered.dropFirst() { queued.present(in: &afterReceipt) }
+        var expected = forgotten
+        next.present(in: &expected)
+        expect(afterReceipt.review == expected.review && afterReceipt.memoryWindow?.visit?.id == next.id,
+               "Removing a confirmed prefix preserves the projected relearning successor and its input identity")
     }
 
     private func testQueuedMemoryWindowFeedback() throws {
@@ -285,7 +396,7 @@ struct MiniStudyClientTests {
         }
         let (started, signal) = AsyncStream<Bool>.makeStream()
         let release = DispatchSemaphore(value: 0)
-        let journal = MiniReviewJournal { inputs in
+        let journal = MiniClientFileWriter<[MiniReviewInput]> { inputs in
             if inputs.map(\.id) == [first.id] {
                 signal.yield(true)
                 signal.finish()
@@ -355,6 +466,7 @@ struct MiniStudyClientTests {
         expect(snapshot.revision == 9 && snapshot.imported, "Native decodes the authoritative service envelope")
         expect(snapshot.ledger.days.first?.startedAt == time, "Service dates preserve the Swift epoch and subsecond facts")
         expect(snapshot.ledger.days.first?.learningWords == [word], "Snapshot preserves the frozen word cohort")
+        expect(snapshot.planning.longTerm.skipTranslation == nil, "An older plan decodes with translation enabled by default")
     }
 
     private var planningObject: [String: Any] {
@@ -925,15 +1037,50 @@ struct MiniStudyClientTests {
         var choose = MiniStudyAction(type: .chooseJudgment, target: .daily, dayId: reviewID, session: .review, word: book)
         choose.judgment = .clear
         snapshot = try await perform(choose)
-        snapshot = try await perform(MiniStudyAction(type: .advanceJudgment, target: .daily,
-                                                   dayId: reviewID, session: .review, word: book))
+        guard var projected = snapshot.ledger.days.first(where: { $0.id == reviewID }),
+              let finalJudgment = projected.review else { preconditionFailure("Expected the final selected judgment") }
+        let advanceJudgment = MiniStudyAction(type: .advanceJudgment, target: .daily,
+                                             dayId: reviewID, session: .review, word: book)
+        let judgmentTime = MiniStudyCommand(expectedRevision: snapshot.revision, action: advanceJudgment).occurredAt ?? .now
+        guard let judgmentInput = MiniReviewInput(action: advanceJudgment, session: finalJudgment, at: judgmentTime) else {
+            preconditionFailure("Expected final judgment journal input")
+        }
+        try client.saveReviewInputs([judgmentInput])
+        guard let restoredJudgment = try client.pendingReviewInputs().first else { preconditionFailure("Expected durable judgment input") }
+        restoredJudgment.present(in: &projected)
+        expect(projected.review?.phase == .spelling && projected.review?.currentWord == book,
+               "The final review judgment immediately shows its first spelling prompt before HTTP completes")
+        let judgmentCommand = MiniStudyCommand(requestId: restoredJudgment.id, expectedRevision: snapshot.revision,
+                                              action: restoredJudgment.action, occurredAt: restoredJudgment.occurredAt)
+        snapshot = try await client.perform(judgmentCommand)
+        expect(snapshot.ledger.days.first(where: { $0.id == reviewID })?.review == projected.review,
+               "The HTTP receipt has exactly the judgment boundary projected from the persisted input")
+        let judgmentReplay = try await client.perform(judgmentCommand)
+        expect(judgmentReplay.revision == snapshot.revision && !restoredJudgment.matches(judgmentReplay),
+               "A repeated final judgment receipt consumes the old cursor without duplicating facts")
         var answer = MiniStudyAction(type: .submitSpelling, target: .daily, dayId: reviewID, session: .review, word: book)
         answer.answer = book.spelling
-        snapshot = try await perform(answer)
-        if snapshot.ledger.days.first(where: { $0.id == reviewID })?.review?.phase == .spelling {
-            snapshot = try await perform(MiniStudyAction(type: .advanceSpelling, target: .daily,
-                                                         dayId: reviewID, session: .review, word: book))
+        answer.advanceOnCorrect = false
+        answer.advanceAfterCorrect = true
+        guard let spelling = projected.review else { preconditionFailure("Expected projected spelling") }
+        let spellingTime = MiniStudyCommand(expectedRevision: snapshot.revision, action: answer).occurredAt ?? .now
+        guard let spellingInput = MiniReviewInput(action: answer, session: spelling, at: spellingTime) else {
+            preconditionFailure("Expected spelling journal input")
         }
+        try client.saveReviewInputs([spellingInput])
+        guard let restoredSpelling = try client.pendingReviewInputs().first else { preconditionFailure("Expected durable spelling input") }
+        restoredSpelling.present(in: &projected)
+        expect(projected.review?.phase == .finished,
+               "The final correct spelling immediately displays the completed review before saving")
+        let spellingCommand = MiniStudyCommand(requestId: restoredSpelling.id, expectedRevision: snapshot.revision,
+                                              action: restoredSpelling.action, occurredAt: restoredSpelling.occurredAt)
+        snapshot = try await client.perform(spellingCommand)
+        expect(snapshot.ledger.days.first(where: { $0.id == reviewID })?.review == projected.review,
+               "The final spelling projection and HTTP acknowledgement retain identical evidence")
+        let spellingReplay = try await client.perform(spellingCommand)
+        expect(spellingReplay.revision == snapshot.revision && !restoredSpelling.matches(spellingReplay),
+               "A replayed final spelling receipt neither adds an attempt nor reopens the finished cursor")
+        try client.saveReviewInputs([])
         snapshot = try await perform(MiniStudyAction(type: .completeReview, target: .daily, dayId: reviewID))
         let finishedReview = snapshot.ledger.days.first { $0.id == reviewID }
         expect(finishedReview?.phase == .finished && finishedReview?.translation.isEmpty == true
@@ -1197,7 +1344,7 @@ struct MiniStudyClientTests {
         }
         var correctedOnce = false
         var scratchStages = Set<Int>()
-        for group in 1...4 {
+        for group in 1...5 {
             if group == 1 {
                 guard let visit = current().memoryWindow?.visit, visit.stage == 0 else {
                     preconditionFailure("Missing full new-word card")
@@ -1232,6 +1379,12 @@ struct MiniStudyClientTests {
                 let resumed = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
                 expect(resumed.planContext?.canContinue == true && resumed.planContext?.canStartExtraGroup == false,
                        "An existing bonus group can be resumed from home")
+            }
+            if group == 5 {
+                plan.plan?.skipTranslation = true
+                snapshot = try await perform(plan)
+                expect(snapshot.planning.longTerm.skipTranslation == true,
+                       "The plan keeps the no-translation setting on the service")
             }
             var visits = 0
             while let visit = current().memoryWindow?.visit {
@@ -1300,16 +1453,64 @@ struct MiniStudyClientTests {
             snapshot = try await perform(next)
             expect(current().learning?.currentWord == word && current().learning?.spellingState == .awaitingFirst,
                    "A previous-round first miss returns for a fresh first answer")
+            if group == 5 {
+                let groupId = current().flow?.groupId
+                spell.advanceAfterCorrect = true
+                let command = MiniStudyCommand(expectedRevision: snapshot.revision, action: spell)
+                snapshot = try await client.perform(command)
+                let replay = try await client.perform(command)
+                expect(replay.revision == snapshot.revision && replay.ledger == snapshot.ledger,
+                       "Replaying the final spelling command cannot complete the automatically skipped group twice")
+                expect(current().flow?.groups.last?.translationSkipped == true && current().flow?.groups.last?.id == groupId
+                       && current().flow?.completed.last?.word == word && current().flow?.completed.last?.groupId == groupId
+                       && current().translation.count == 3 && current().flow?.completed.count == group,
+                       "With the plan enabled final spelling completes the group without a translation command or answer")
+                plan.plan?.skipTranslation = false
+                snapshot = try await perform(plan)
+                expect(snapshot.planning.longTerm.skipTranslation == false,
+                       "The persisted setting can be explicitly turned off")
+                continue
+            }
             snapshot = try await perform(spell)
             snapshot = try await perform(next)
             expect(current().learning?.phase == .finished,
                    "A correct first answer in the latest round exits spelling despite an older miss")
+            if group == 3 {
+                guard let flow = current().flow else { preconditionFailure("Missing group to skip") }
+                let action = MiniStudyAction.skipGroupTranslation(dayId: dayId, groupId: flow.groupId)
+                let command = MiniStudyCommand(expectedRevision: snapshot.revision, action: action)
+                try client.savePending(command)
+                guard let recovered = try client.pendingCommand() else { preconditionFailure("Missing durable skip") }
+                expect(recovered.requestId == command.requestId && recovered.action.dayId == dayId
+                       && recovered.action.groupId == flow.groupId,
+                       "A recovered skip targets the original group with its unchanged request identity")
+                snapshot = try await client.perform(recovered)
+                let replay = try await client.perform(recovered)
+                expect(replay.revision == snapshot.revision && replay.ledger == snapshot.ledger,
+                       "Replaying a group skip cannot complete or schedule another word")
+                try client.clearPending(requestId: recovered.requestId)
+                let completed = current().flow?.completed.last
+                expect(current().flow?.groups.last?.translationSkipped == true && completed?.word == word
+                       && completed?.attemptId == nil && completed?.groupId == flow.groupId
+                       && current().flow?.completed.count == group,
+                       "Skipped translation retains a group-sourced completion without inventing an answer")
+                expect(current().translation.count == 2 && current().translationCount == 2
+                       && current().translationGroupStart == 2,
+                       "A skipped group adds no translation page or question-index gap")
+                continue
+            }
             snapshot = try await perform(.init(type: .completeLearning, target: .daily, dayId: dayId))
             var writing = MiniStudyAction(type: .publishWriting, target: .daily, dayId: dayId)
             writing.prompts = [.init(id: UUID(), sentence: .init(word: word, english: "Please show me the \(word.spelling).", chinese: "请把它给我看看。"),
-                                     direction: group.isMultiple(of: 2) ? .chineseToEnglish : .englishToChinese, focusIds: [])]
+                                     direction: current().translationIndex.isMultiple(of: 2) ? .englishToChinese : .chineseToEnglish,
+                                     focusIds: [])]
             snapshot = try await perform(writing)
             guard let task = current().currentTranslation else { preconditionFailure("Missing independent translation") }
+            if group == 4 {
+                expect(current().translationGroupStart == 2 && current().translationIndex == 2
+                       && task.id == dayId + "/2" && current().translationTask(at: 1) == nil,
+                       "Writing after a skipped group opens the next real question and excludes earlier groups")
+            }
             var submit = MiniStudyAction(type: .submitTranslation, target: .daily, dayId: dayId)
             submit.taskId = task.id
             submit.answer = task.reference
@@ -1337,10 +1538,10 @@ struct MiniStudyClientTests {
         expect(current().flow?.goalReached == true && current().paused && current().flow?.window.members.isEmpty == false,
                "The final daily goal stops new learning while preserving unfinished window words")
         let preview = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
-        expect(preview.planContext?.completedNewCount == 4 && preview.planContext?.remainingNewCount == 0
+        expect(preview.planContext?.completedNewCount == 5 && preview.planContext?.remainingNewCount == 0
                && preview.planContext?.effective.dailyNewGoal == 2 && preview.planContext?.canStartExtraGroup == true
                && snapshot.planning.longTerm.dailyNewGoal == 2 && snapshot.planning.dailyOverrides.isEmpty,
-               "After two optional groups the homepage offers another and preserves the original plan")
+               "After three optional groups the homepage offers another and preserves the original plan")
         let review = MiniAssessmentClient(study: client)
         guard let timezone = TimeZone(identifier: "Asia/Shanghai") else { preconditionFailure("Missing test timezone") }
         let days = Dictionary(grouping: current().translation) {
@@ -1374,5 +1575,27 @@ struct MiniStudyClientTests {
     private func write(_ data: Data, to file: URL) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: file)
+    }
+}
+
+// Recreate envelopes and queues from installations predating the per-input journal.
+private extension MiniStudyClient {
+    func savePending(_ command: MiniStudyCommand) throws {
+        try writeLegacy(command, file: "pending-command.json")
+    }
+
+    func saveReviewInputs(_ inputs: [MiniReviewInput]) throws {
+        try writeLegacy(inputs, file: "review-inputs.json")
+    }
+
+    func clearPending(requestId: UUID) throws {
+        if let saved = try pendingCommand(), saved.requestId == requestId {
+            try FileManager.default.removeItem(at: recoveryDirectory.appending(path: "pending-command.json"))
+        }
+    }
+
+    private func writeLegacy<T: Encodable>(_ item: T, file: String) throws {
+        try FileManager.default.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(item).write(to: recoveryDirectory.appending(path: file), options: .atomic)
     }
 }

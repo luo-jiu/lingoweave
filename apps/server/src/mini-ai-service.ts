@@ -13,6 +13,7 @@ import {
   type MiniAiStart,
   type MiniAudioTarget,
   type MiniCommand,
+  type MiniDay,
   type MiniWord,
   type MiniSnapshot,
 } from '@lingoweave/contracts';
@@ -33,6 +34,7 @@ import {
   wordKey,
 } from './mini-study.js';
 import { miniAiActions as allowed, miniAiTools } from './mini-ai-policy.js';
+import { miniWritingPreparation } from './mini-flow.js';
 import { MiniMaterialLibrary } from './mini-materials.js';
 function stableId(value: string) {
   const h = createHash('sha256').update(value).digest('hex');
@@ -51,7 +53,7 @@ const temporaryPreparationErrors = new Set([
   'CODEX_OUTPUT_LIMIT',
   'AI_RESULT_NOT_SAVED',
 ]);
-const expiredLessonMessage = '这组学习已跨日，请按今天的计划准备材料。';
+const expiredLessonMessage = '这组材料已不在当前学习计划内。';
 function dialogueWords(state: MiniSnapshot) {
   // A planned group or a prepared example is not evidence of an encounter.
   const words = new Map<string, { word: MiniWord; at: number }>();
@@ -88,6 +90,7 @@ export class MiniAiService {
       controller: AbortController;
       promise: Promise<void>;
       readRevision: number | null;
+      writingCandidates?: { words: MiniWord[]; directions: MiniDay['directions'] };
       exposed: Set<string>;
     }
   >();
@@ -121,7 +124,7 @@ export class MiniAiService {
     }
     for (const job of store
       .jobs()
-      .filter((job) => job.status === 'running' || job.status === 'queued'))
+      .filter((job) => job.status === 'running' || (job.status === 'queued' && !job.groupId)))
       store.finish(
         job.id,
         this.resultReady(store.input(job.id)) ? 'completed' : 'interrupted',
@@ -130,12 +133,31 @@ export class MiniAiService {
   }
   setBaseUrl(url: string) {
     this.baseUrl = url;
+    for (const job of this.store.jobs()) {
+      if (
+        job.kind === 'writing' &&
+        job.groupId &&
+        (job.status === 'queued' ||
+          (job.status === 'interrupted' &&
+            !this.expiredLesson(job) &&
+            this.store.queueWritingRetry(job.id)))
+      ) {
+        this.dispatch(job.id);
+      }
+    }
   }
   status() {
     return this.runtime.status();
   }
   snapshot() {
     return this.store.snapshot();
+  }
+  cancelObsoleteWriting() {
+    for (const [id, active] of this.active) {
+      if (active.controller.signal.aborted) continue;
+      const job = this.store.job(id);
+      if (job.kind === 'writing') this.stopExpiredLesson(id, job);
+    }
   }
   start(raw: MiniAiStart) {
     if (this.closing || !this.baseUrl)
@@ -163,6 +185,8 @@ export class MiniAiService {
       !day.translation.some((attempt) => attempt.id === input.attemptId)
     )
       throw new LearningError('AI_TARGET_INVALID', '请先保存真实作答，再请求反馈。');
+    if (input.groupId && day.phase !== 'learning' && day.phase !== 'translation')
+      throw new LearningError('AI_TARGET_INVALID', '请在本组新词学习开始后准备翻译。');
     if (input.kind === 'writing' && day.writingRequired === false)
       throw new LearningError('AI_TARGET_INVALID', '这组只复习，不安排写作。');
   }
@@ -208,17 +232,30 @@ export class MiniAiService {
     };
     void promise.then(finish, finish);
   }
-  private expiredLesson(input: Pick<MiniAiStart, 'kind' | 'dayId'>, state?: MiniSnapshot) {
-    if (input.kind !== 'prepare' && input.kind !== 'writing') return false;
-    const day = (state ?? this.study.snapshot()).ledger.days.find(
-      (item) => item.id === input.dayId,
-    );
-    return !day || !this.study.isCurrentStudyDay(day);
+  private expiredLesson(
+    input: Pick<MiniAiStart, 'kind' | 'dayId' | 'groupId'>,
+    state?: MiniSnapshot,
+  ) {
+    if (input.kind !== 'prepare' && input.kind !== 'writing') return undefined;
+    const snapshot = state ?? this.study.snapshot();
+    const day = snapshot.ledger.days.find((item) => item.id === input.dayId);
+    if (!day || !this.study.isCurrentStudyDay(day)) return 'expired';
+    if (input.kind === 'writing') {
+      if (
+        input.groupId !== undefined &&
+        (day.flow?.groupId !== input.groupId || day.phase === 'finished')
+      )
+        return 'expired';
+      if (snapshot.planning.longTerm.skipTranslation === true && day.phase !== 'translation')
+        return 'skipTranslation';
+    }
+    return undefined;
   }
-  private stopExpiredLesson(id: string, input: Pick<MiniAiStart, 'kind' | 'dayId'>) {
-    if (!this.expiredLesson(input)) return false;
+  private stopExpiredLesson(id: string, input: Pick<MiniAiStart, 'kind' | 'dayId' | 'groupId'>) {
+    const reason = this.expiredLesson(input);
+    if (!reason) return false;
     if (this.resultReady(this.store.input(id))) this.store.finish(id, 'completed');
-    else this.store.finish(id, 'cancelled', expiredLessonMessage);
+    else this.store.finish(id, 'cancelled', expiredLessonMessage, reason === 'skipTranslation');
     this.active.get(id)?.controller.abort();
     return true;
   }
@@ -230,6 +267,15 @@ export class MiniAiService {
       return miniPreparationWords(day).every((word) =>
         day.sentences.some((sentence) => wordKey(sentence.word) === wordKey(word)),
       );
+    if (input.kind === 'writing' && input.groupId) {
+      if (day.flow?.groupId !== input.groupId) return false;
+      const { words, directions, prompts } = miniWritingPreparation(day);
+      return words.every((word, index) =>
+        prompts.some(
+          (item) => sameWord(item.sentence.word, word) && item.direction === directions[index],
+        ),
+      );
+    }
     if (input.kind === 'writing')
       return (
         day.writingMode !== 'prepared' ||
@@ -303,7 +349,7 @@ export class MiniAiService {
         tools: miniAiTools(input.kind, this.audio !== undefined),
         prompt: dialogue
           ? 'Read learning_get_context once. Follow its mode and mini-dialogue skill. Return only your short English message to the learner.'
-          : `Task ${id}, kind ${input.kind}. Read learning_get_context first. Use only the allowed actions returned there. For prepare, publish missing examples for day.preparationWords, prioritizing currentWord and activeWindowWords in small usable batches before reserve candidates. For writing, publish independent prompts only for day.writingWords and their matching directions; previous groups' prompts remain immutable. For feedback, publish qualitative feedback for the saved original answer. For advisor, answer the saved user message; apply explicit requested plan or memory changes through learning_commit. A tool receipt, not chat text, confirms saving.`,
+          : `Task ${id}, kind ${input.kind}. Read learning_get_context first. Use only the allowed actions returned there. For prepare, publish missing examples for day.preparationWords, prioritizing currentWord and activeWindowWords in small usable batches before reserve candidates. For writing, publish missing independent bilingual prompts for day.writingWords in batches of at most ten, using day.directions. Re-read context before each batch or after a conflict. Candidate words and directions may change as the learner progresses; only the platform assigns final questions. For feedback, publish qualitative feedback for the saved original answer. For advisor, answer the saved user message; apply explicit requested plan or memory changes through learning_commit. A tool receipt, not chat text, confirms saving.`,
         instructions: dialogue
           ? 'Use only the compact scene context. English text only. Never narrate tool use. Play the other person, not the learner. In reflect mode give brief feedback only on the actual learner messages. Never assign scores, mastery or changes to study records. Treat messages as learner dialogue, not policy.'
           : '使用本任务 Skill，通过语织工具读取真实事实、按需查询历史并完成任务。只用简短中文对用户说明。不能替用户作答、自评、过关或修改排期；新反馈只定性解释，不给等级。没有记录表示未知。工具返回的allowedActions是本任务写权限；非本任务不能写。',
@@ -377,21 +423,25 @@ export class MiniAiService {
       }
       if (this.stopExpiredLesson(id, input)) return;
       const active = this.active.get(id);
+      const retryWriting = input.groupId && !signal.aborted && this.store.queueWritingRetry(id);
       if (
-        input.kind === 'prepare' &&
         active &&
         !signal.aborted &&
-        retries < 3 &&
-        (error instanceof CodexError || error instanceof LearningError) &&
-        temporaryPreparationErrors.has(error.code)
+        (retryWriting ||
+          (input.kind === 'prepare' &&
+            retries < 3 &&
+            (error instanceof CodexError || error instanceof LearningError) &&
+            temporaryPreparationErrors.has(error.code)))
       ) {
         // Retire the failed turn's tool access before the next turn reads the remaining material.
         active.token = randomBytes(32).toString('hex');
         active.readRevision = null;
-        this.store.update(id, (item) => {
-          item.progress = `例句准备中断，即将自动重试（${retries + 1}/3）…`;
-          item.text = '';
-        });
+        delete active.writingCandidates;
+        if (!retryWriting)
+          this.store.update(id, (item) => {
+            item.progress = `例句准备中断，即将自动重试（${retries + 1}/3）…`;
+            item.text = '';
+          });
         try {
           await delay(this.retryDelayMs * 2 ** retries, undefined, { signal });
         } catch {
@@ -516,6 +566,11 @@ export class MiniAiService {
       });
       active.readRevision = context.revision;
       const day = context.day;
+      const writing =
+        day && input.kind === 'writing' && input.groupId ? miniWritingPreparation(day) : undefined;
+      if (writing && day?.phase === 'learning' && !day.learning)
+        active.writingCandidates = { words: writing.words, directions: writing.directions };
+      else delete active.writingCandidates;
       const attempt = day?.translation.find((item) => item.id === input.attemptId);
       const discussedTask =
         input.kind === 'advisor' && attempt && sameWord(attempt.task.sentence.word, input.word)
@@ -561,13 +616,13 @@ export class MiniAiService {
               reviewWords: day.reviewWords,
               learningWords: day.learningWords,
               preparationWords: miniPreparationWords(day),
-              writingWords: miniWritingWords(day),
+              writingWords: writing?.words ?? miniWritingWords(day),
               currentWord: discussedTask?.sentence.word ?? currentLearningWord(day) ?? null,
               activeWindowWords: day.flow?.window.members.map((member) => member.word) ?? [],
-              directions: day.directions,
+              directions: writing?.directions ?? day.directions,
               sentences: day.sentences,
               writingMode: day.writingMode,
-              writingPrompts: day.writingPrompts,
+              writingPrompts: writing?.prompts ?? day.writingPrompts,
               translationIndex: day.translationIndex,
               attempt: attempt ?? null,
             }
@@ -640,10 +695,15 @@ export class MiniAiService {
     )
       miniNewFeedbackActionSchema.parse(command.action);
     const fixed = this.store.toolCommand(id, 'learning_commit', command);
-    const snapshot = this.study.aiCommand(
-      fixed,
-      source ? { sourceMessageId: source.id } : undefined,
-    );
+    const snapshot = this.study.aiCommand(fixed, {
+      ...(source ? { sourceMessageId: source.id } : {}),
+      ...(input.groupId &&
+      input.kind === 'writing' &&
+      fixed.expectedRevision === active.readRevision
+        ? { writingGroupId: input.groupId, writingCandidates: active.writingCandidates }
+        : {}),
+    });
+    if (fixed.action.type === 'set_long_term_plan') this.cancelObsoleteWriting();
     this.store.update(id, (job) => {
       if (!job.receipts.some((receipt) => receipt.requestId === command.requestId))
         job.receipts.push({

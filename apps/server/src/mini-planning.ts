@@ -10,6 +10,7 @@ import type {
   MiniWord,
 } from '@lingoweave/contracts';
 import { LearningError } from './learning-store.js';
+import { skipMiniFlowTranslation } from './mini-flow.js';
 import { resizeMiniReview } from './mini-review-groups.js';
 import {
   advancesCorrectSpelling,
@@ -448,6 +449,18 @@ function refreshFlowPlan(state: MiniSnapshot, day: MiniDay, timezone: string, at
   );
   if (!day.flow.goalReached) day.paused = paused;
 }
+function finishSpelledGroupWithoutTranslation(state: MiniSnapshot, day: MiniDay, at: number) {
+  if (
+    !state.planning.longTerm.skipTranslation ||
+    !day.flow ||
+    day.phase !== 'learning' ||
+    day.paused ||
+    day.writingRequired === false ||
+    day.learning?.phase !== 'finished'
+  )
+    return;
+  skipMiniFlowTranslation(day, day.flow.groupId, at);
+}
 function enforceBudget(state: MiniSnapshot, day: MiniDay, at: number) {
   const session = currentMiniPlanSession(state);
   if (!session || session.dayId !== day.id) return;
@@ -527,8 +540,13 @@ export function applyMiniPlannedAction(
   const date = localDay(dateAt(receivedAt), timezone);
   const pending = pendingMiniDay(state, date);
   switch (action.type) {
-    case 'set_long_term_plan':
-      state.planning.longTerm = action.plan;
+    case 'set_long_term_plan': {
+      const skipTranslation =
+        action.plan.skipTranslation ?? state.planning.longTerm.skipTranslation;
+      state.planning.longTerm = {
+        ...action.plan,
+        ...(skipTranslation !== undefined && { skipTranslation }),
+      };
       if (pending) {
         refreshFlowPlan(
           state,
@@ -539,6 +557,7 @@ export function applyMiniPlannedAction(
         enforceBudget(state, pending, receivedAt);
       }
       return;
+    }
     case 'set_today_plan': {
       requireToday(action.date, action.timezone, receivedAt);
       const plan = {
@@ -768,6 +787,7 @@ export function applyMiniPlannedAction(
       (!state.planning.nextSessionOverride || intent === 'review')
     ) {
       state.planning.activeDayId = selected.id;
+      finishSpelledGroupWithoutTranslation(state, selected, at);
       enforceBudget(state, selected, receivedAt);
       return;
     }
@@ -852,6 +872,7 @@ export function applyMiniPlannedAction(
       const opened = currentMiniPlanSession(state);
       if (restPractice && day.writingRequired === false && opened && learningGroup)
         opened.restStudyDayId = learningGroup.id;
+      finishSpelledGroupWithoutTranslation(state, day, at);
       enforceBudget(state, day, receivedAt);
     }
     return;
@@ -881,6 +902,7 @@ export function applyMiniPlannedAction(
       false,
       source,
     );
+    finishSpelledGroupWithoutTranslation(state, pending, at);
     enforceBudget(state, pending, receivedAt);
     return;
   }
@@ -915,6 +937,12 @@ export function applyMiniPlannedAction(
     !pending.studiedWords.some((item) => spellingKey(item.word) === spellingKey(action.word));
   applyMiniAction(state, action, at, defaultTimezone, undefined, requestId);
   if (background || action.target !== 'daily' || !pending) return;
+  if (
+    (action.type === 'advance_spelling' || action.type === 'submit_spelling') &&
+    action.dayId === pending.id &&
+    action.session === 'learning'
+  )
+    finishSpelledGroupWithoutTranslation(state, pending, at);
   if (action.type === 'pause' && action.paused) {
     finishSession(state, receivedAt, 'manual');
     return;
@@ -927,6 +955,7 @@ export function applyMiniPlannedAction(
     action.type === 'mark_studied' ||
     action.type === 'advance_spelling' ||
     action.type === 'advance_translation' ||
+    action.type === 'skip_group_translation' ||
     advancesCorrectSpelling(action) ||
     (action.type === 'submit_spelling' &&
       action.advanceOnCorrect &&
@@ -989,6 +1018,7 @@ export function enforceMiniDueGate(
         'mark_studied',
         'advance_spelling',
         'advance_translation',
+        'skip_group_translation',
         'complete_review',
         'complete_learning',
       ].includes(action.type)

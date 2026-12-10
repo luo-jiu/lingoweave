@@ -181,18 +181,29 @@ export class MiniAiStore {
       if (!state.imported) throw new LearningError('AI_IMPORT_REQUIRED', '请先迁入原有聊天记录。');
       const shared = state.jobs.find(
         (job) =>
-          running(job) &&
+          (running(job) || (input.groupId !== undefined && job.status !== 'completed')) &&
           (input.kind === 'advisor' || input.kind === 'dialogue'
             ? job.conversationId === input.conversationId
             : job.kind === input.kind &&
               job.dayId === input.dayId &&
+              job.groupId === input.groupId &&
               job.attemptId === input.attemptId),
       );
       if (shared) {
         if (input.kind === 'advisor' || input.kind === 'dialogue')
           throw new LearningError('AI_BUSY', '这段对话仍在处理，请等待或停止后再发送。');
+        const resume = shared.status === 'cancelled' && shared.stoppedByTranslationSetting === true;
+        if (resume) {
+          // validate() already confirmed that this group requests translation again.
+          shared.status = 'queued';
+          shared.error = null;
+          shared.progress = '本组已启用翻译，继续准备剩余题目…';
+          shared.text = '';
+          delete shared.stoppedByTranslationSetting;
+          shared.updatedAt = swiftTime(this.now());
+        }
         this.receipt(input.requestId, input, shared.id);
-        return { job: shared, dispatch: false };
+        return { job: shared, dispatch: resume };
       }
       if (input.kind === 'dialogue') {
         const scene = state.jobs.filter((job) => job.conversationId === input.conversationId);
@@ -224,6 +235,7 @@ export class MiniAiStore {
         kind: input.kind,
         status: 'queued',
         ...(input.dayId ? { dayId: input.dayId } : {}),
+        ...(input.groupId ? { groupId: input.groupId } : {}),
         ...(input.attemptId ? { attemptId: input.attemptId } : {}),
         conversationId: input.conversationId,
         ...(input.dialogueStep ? { dialogueStep: input.dialogueStep } : {}),
@@ -258,6 +270,31 @@ export class MiniAiStore {
       return { job, dispatch: true };
     });
   }
+  queueWritingRetry(id: string) {
+    return this.mutate((state) => {
+      const job = state.jobs.find((item) => item.id === id);
+      if (
+        !job?.groupId ||
+        job.kind !== 'writing' ||
+        !['running', 'interrupted'].includes(job.status)
+      )
+        return false;
+      if (
+        state.jobs.some(
+          (item) =>
+            item.dayId === job.dayId && item.groupId === job.groupId && item.writingRetryUsed,
+        )
+      )
+        return false;
+      job.writingRetryUsed = true;
+      job.status = 'queued';
+      job.progress = '翻译题准备中断，正在进行唯一一次自动重试…';
+      job.error = null;
+      job.text = '';
+      job.updatedAt = swiftTime(this.now());
+      return true;
+    });
+  }
   update(id: string, update: (job: MiniAiJob) => void) {
     return this.mutate((state) => {
       const job = state.jobs.find((item) => item.id === id);
@@ -267,11 +304,18 @@ export class MiniAiStore {
       return job;
     });
   }
-  finish(id: string, status: MiniAiJob['status'], error: string | null = null) {
+  finish(
+    id: string,
+    status: MiniAiJob['status'],
+    error: string | null = null,
+    stoppedByTranslationSetting = false,
+  ) {
     return this.mutate((state) => {
       const job = state.jobs.find((item) => item.id === id);
       if (!job) throw new LearningError('AI_JOB_NOT_FOUND', '找不到这项 AI 任务。', 404);
       job.status = status;
+      if (stoppedByTranslationSetting && job.groupId) job.stoppedByTranslationSetting = true;
+      else delete job.stoppedByTranslationSetting;
       job.error = error;
       job.updatedAt = swiftTime(this.now());
       job.progress = status === 'completed' ? '已完成' : (error ?? '已停止');
@@ -322,6 +366,7 @@ export class MiniAiStore {
       }
       if (kind === 'retry' && !running(job) && job.status !== 'completed') {
         validateRetry?.();
+        delete job.stoppedByTranslationSetting;
         job.status = 'queued';
         job.error = null;
         job.text = '';

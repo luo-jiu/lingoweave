@@ -26,8 +26,7 @@ struct MiniReviewStorage {
     private let directory: URL
 
     init(directory: URL? = nil) {
-        self.directory = directory ?? URL.applicationSupportDirectory
-            .appending(path: Bundle.main.bundleIdentifier ?? "com.lingoweave.mini", directoryHint: .isDirectory)
+        self.directory = directory ?? MiniApplicationSupport.directory
             .appending(path: "Review", directoryHint: .isDirectory)
     }
 

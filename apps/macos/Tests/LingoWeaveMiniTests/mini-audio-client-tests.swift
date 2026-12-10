@@ -2,6 +2,11 @@ import AVFoundation
 import Foundation
 
 private actor AudioTestService: MiniAudioServing {
+    func observed(_ input: MiniLocalAudioStart) async throws -> MiniAudioPlaybackReceipt {
+        let request = input.playback
+        return MiniAudioPlaybackReceipt(id: UUID(), requestId: request.requestId, assetId: request.assetId,
+            visitId: request.visitId, status: .started, authorizedAt: .now, startedAt: input.occurredAt, learningRevision: 7)
+    }
     var requests: [MiniAudioRequest] = []
     var authorizations: [MiniAudioPlaybackRequest] = []
     var starts: [MiniAudioPlaybackStart] = []
@@ -28,6 +33,7 @@ private actor AudioTestService: MiniAudioServing {
     func savedStarts() -> [MiniAudioPlaybackStart] { starts }
     func savedAuthorizations() -> [MiniAudioPlaybackRequest] { authorizations }
     func savedRequests() -> [MiniAudioRequest] { requests }
+    func savedEvents() -> [String] { events }
     func request(_ input: MiniAudioRequest, retryTransport: Bool) async throws -> MiniAudioResult {
         requests.append(input); events.append("request")
         if delayRequests { await withCheckedContinuation { waiting.append($0) } }
@@ -111,9 +117,30 @@ private actor PreparationTestService: MiniAudioServing {
     func snapshot() async throws -> MiniAudioSnapshot {
         MiniAudioSnapshot(schemaVersion: 1, revision: 0, assets: assets, jobs: Array(jobs.values), playbacks: [])
     }
-    func file(_ id: UUID) async throws -> Data { preconditionFailure("Background preparation never downloads playback data") }
+    func file(_ id: UUID) async throws -> Data { Data([1, 2, 3]) }
+    func observed(_ input: MiniLocalAudioStart) async throws -> MiniAudioPlaybackReceipt { preconditionFailure("Preparation never reports playback") }
     func authorize(_ input: MiniAudioPlaybackRequest) async throws -> MiniAudioPlaybackReceipt { preconditionFailure("Background preparation never authorizes playback") }
     func started(_ input: MiniAudioPlaybackStart) async throws -> MiniAudioPlaybackReceipt { preconditionFailure("Background preparation never reports playback") }
+}
+
+private actor AudioRefreshLatch {
+    private var released = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var arrivals = 0
+
+    func wait() async {
+        arrivals += 1
+        if !released { await withCheckedContinuation { waiting.append($0) } }
+    }
+
+    func count() -> Int { arrivals }
+
+    func release() {
+        released = true
+        let pending = waiting
+        waiting = []
+        for continuation in pending { continuation.resume() }
+    }
 }
 
 @MainActor
@@ -154,6 +181,10 @@ struct MiniAudioClientTests {
         try await tests.testLateGenerationNeverPlaysAfterLeaving()
         try await tests.testPauseHideAndMuteNeverReplayTheSameVisit()
         try await tests.testSpellingIsManualAndAuthorizationPrecedesPlayback()
+        try await tests.testPlaybackStartsWhileAuthorizedRefreshIsPending()
+        try await tests.testPlaybackReusesReadyPreparationWithinItsScope()
+        try await tests.testLocalPlaybackUsesPreparedBytesBeforeReturningFromInput()
+        try await tests.testProjectedSpellingFeedbackUsesOnlyTheSubmittedWord()
         try await tests.testAutomaticAdvancePronouncesTheSavedResult()
         try await tests.testPreviewAuditionsWithoutLearningOrRecovery()
         try await tests.testSameIDModeChangesInvalidateGeneration()
@@ -170,7 +201,7 @@ struct MiniAudioClientTests {
         try tests.testWindowPreparationWaitsForTheEntirePool()
         tests.testLegacyPreparationRequiresAllCards()
         tests.testSingletonPreparationAndWindowWithoutVisit()
-        print("33 mini audio visit, sequence, preparation and recovery tests passed.")
+        print("Mini audio visit, sequence, preparation and recovery tests passed.")
         let environment = ProcessInfo.processInfo.environment
         if let address = environment["MINI_TEST_AUDIO_SERVICE_URL"], let url = URL(string: address),
            let token = environment["MINI_TEST_AUDIO_TOKEN_PATH"] {
@@ -512,7 +543,8 @@ struct MiniAudioClientTests {
         try await wait { player.plays == 2 }
         closedFinish?(true)
         await Task.yield()
-        expect(await service.counts().0 == 2, "A finish callback from the collapsed card cannot advance the revealed card")
+        expect(await service.counts().1 == 2 && player.plays == 2,
+               "A finish callback from the collapsed card cannot authorize or play the revealed card's sentence")
         player.onFinish?(true)
         try await wait { player.plays == 3 }
         controller.update(expanded, visible: true, muted: false) { _ in }
@@ -605,7 +637,7 @@ struct MiniAudioClientTests {
         try await wait { controller.notice != nil && controller.busyTarget == nil }
         controller.update(missing, visible: true, muted: false) { _ in }
         for _ in 0..<10 { await Task.yield() }
-        expect(await service.counts().0 == 3 && player.plays == 2,
+        expect(await service.counts().0 == 2 && player.plays == 2,
                "An unavailable sentence leaves a visible failure and waits for an explicit replay")
         controller.disconnect()
     }
@@ -690,7 +722,6 @@ struct MiniAudioClientTests {
     private func testSpellingIsManualAndAuthorizationPrecedesPlayback() async throws {
         let (service, player, controller, directory) = try fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         var refreshed = false
-        player.beforePlay = { self.expect(refreshed, "The learning revision is refreshed before sound starts") }
         controller.update(presentation("spelling", automatic: false), visible: true, muted: false) { revision in
             self.expect(revision == 7 && controller.authorizing, "Playback authorization locks study submission until refresh")
             refreshed = true
@@ -702,8 +733,92 @@ struct MiniAudioClientTests {
         let saved = await service.savedAuthorizations()
         expect(saved.first?.mode == .manual && saved.first?.context == .daily(dayId: "day", session: .learning),
                "Manual spelling audio retains its real learning target for help accounting")
-        try await wait { await service.counts().2 == 1 }
+        try await wait { await service.counts().2 == 1 && refreshed }
         controller.disconnect()
+    }
+
+    @MainActor
+    private func testPlaybackStartsWhileAuthorizedRefreshIsPending() async throws {
+        let (service, player, controller, directory) = try fixture()
+        defer { controller.disconnect(); try? FileManager.default.removeItem(at: directory) }
+        let refresh = AudioRefreshLatch()
+        await service.setAuthorizationsDelayed(true)
+        controller.update(presentation("slow-refresh", automatic: false), visible: true, muted: false) { revision in
+            self.expect(revision == 7, "Refresh uses the saved authorization revision")
+            await refresh.wait()
+        }
+        controller.play(.word(apple))
+        try await wait { await service.counts().1 == 1 }
+        let refreshesBeforeAuthorization = await refresh.count()
+        expect(player.plays == 0 && controller.authorizing && refreshesBeforeAuthorization == 0,
+               "A fetched asset cannot play or refresh before its authorization arrives")
+        await service.releaseAuthorizations()
+        try await wait {
+            let count = await refresh.count()
+            return player.plays == 1 && count == 1
+        }
+        try await wait { await service.counts().2 == 1 }
+        expect(controller.playingTarget == .word(apple) && controller.authorizing,
+               "Authorized audio and its start receipt proceed while snapshot synchronization is still blocked")
+        expect(await service.savedAuthorizations().first?.mode == .manual,
+               "Starting before refresh preserves the original manual authorization")
+        await refresh.release()
+        try await wait { !controller.authorizing }
+        expect(player.plays == 1, "Completing the delayed refresh never replays the word")
+
+        await service.setAuthorizationsDelayed(true)
+        controller.play(.word(apple))
+        try await wait { await service.counts().1 == 2 }
+        let next = MiniAudioPresentation(id: "slow-refresh-next", word: book, context: nil,
+                                         automatic: false, enabled: true, preview: false)
+        controller.update(next, visible: true, muted: false) { _ in
+            preconditionFailure("A stale authorization cannot refresh the next word")
+        }
+        await service.releaseAuthorizations()
+        for _ in 0..<10 { await Task.yield() }
+        let afterStaleAuthorization = await service.counts()
+        expect(player.plays == 1 && afterStaleAuthorization.2 == 1,
+               "A delayed authorization still cannot play or report a start after the card changes")
+    }
+
+    @MainActor
+    private func testPlaybackReusesReadyPreparationWithinItsScope() async throws {
+        let (service, player, controller, directory) = try fixture()
+        defer { controller.disconnect(); try? FileManager.default.removeItem(at: directory) }
+        let target = MiniAudioTarget.word(apple)
+        controller.update(presentation("ready-prefetch", automatic: false), visible: true, muted: false) { _ in }
+        controller.prefetch([target], scope: "lesson-one")
+        try await wait { controller.preparationProgress(for: [target], scope: "lesson-one").isReady }
+        guard let prepared = controller.preparationItems[target.requestKey]?.asset else {
+            preconditionFailure("Expected the ready preparation asset")
+        }
+        for expectedPlays in 1...2 {
+            controller.play(target)
+            try await wait {
+                let count = await service.counts().2
+                return player.plays == expectedPlays && count == expectedPlays
+            }
+            player.onFinish?(true)
+        }
+        let firstScope = await service.counts()
+        let authorizations = await service.savedAuthorizations()
+        expect(firstScope.0 == 1 && firstScope.1 == 2 && firstScope.2 == 2,
+               "Ready preparation avoids repeated ensure requests while every playback remains authorized and recorded")
+        expect(authorizations.allSatisfy { $0.assetId == prepared.id && $0.mode == .manual },
+               "Both replays use the exact prepared asset with fresh manual authorizations")
+        expect(await service.savedEvents().filter { $0 == "file" }.count == 1,
+               "Repeated playback downloads the immutable prepared WAV only once")
+        controller.prefetch([], scope: "lesson-two")
+        controller.play(target)
+        try await wait {
+            let count = await service.counts().2
+            return player.plays == 3 && count == 3
+        }
+        let nextScope = await service.counts()
+        expect(nextScope.0 == 2 && nextScope.1 == 3,
+               "Changing preparation scope obtains a fresh asset reference before authorizing playback")
+        expect(await service.savedEvents().filter { $0 == "file" }.count == 2,
+               "A different returned asset identity downloads its own WAV")
     }
 
     @MainActor
@@ -756,7 +871,7 @@ struct MiniAudioClientTests {
                "Preview uses the shared regeneration request with the selected target and voice")
         expect(player.plays == 3, "Regeneration prepares an asset and waits for an explicit replay")
         controller.prefetch([.word(book)], scope: "preview:day")
-        try await wait { await service.counts().0 == 5 }
+        try await wait { await service.counts().0 == 4 }
         controller.update(card, visible: true, muted: true) { _ in preconditionFailure("No preview learning refresh") }
         controller.play(.word(apple))
         expect(player.plays == 3 && controller.playingTarget == nil, "Preview mute stops playback and blocks manual sound")
@@ -791,6 +906,7 @@ struct MiniAudioClientTests {
         try await Task.sleep(for: .milliseconds(20))
         let normalCounts = await service.counts()
         expect(player.plays == 0 && normalCounts.1 == 0, "Normal generation cannot play or authorize after same-ID preview entry")
+        controller.prefetch([], scope: "preview-generation")
         controller.play(.word(apple))
         try await wait { await service.counts().0 == 2 }
         controller.update(presentation("shared", automatic: false), visible: true, muted: false) { _ in }
@@ -837,17 +953,110 @@ struct MiniAudioClientTests {
         player.canPlay = true
         await service.setFailures(starts: 1)
         controller.play(.word(apple))
-        try await wait { await service.counts().2 == 1 && !controller.hasPendingReceipt }
-        expect(controller.notice == nil, "A failed background receipt does not add saving feedback to the card")
+        try await wait { await service.counts().2 == 1 && controller.hasPendingReceipt }
+        let pending = try MiniAudioRecovery(directory: directory).load()
+        expect(pending.count == 1, "An unacknowledged start survives the lost response")
         controller.disconnect()
-        let resumed = MiniAudioController(client: service, player: AudioTestPlayer(), recovery: MiniAudioRecovery(directory: directory), pollNanoseconds: 1_000_000)
+        let resumed = MiniAudioController(client: service, player: AudioTestPlayer(), recovery: MiniAudioRecovery(directory: directory))
         resumed.update(presentation("restored", automatic: false), visible: true, muted: false) { _ in }
-        for _ in 0..<10 { await Task.yield() }
-        expect(await service.counts().2 == 1 && !resumed.hasPendingReceipt,
-               "An exhausted background receipt is not retried again when reopening")
-        expect(try MiniAudioRecovery(directory: directory).load().isEmpty,
-               "The exhausted receipt leaves the background outbox")
+        try await wait { await service.counts().2 == 2 && !resumed.hasPendingReceipt }
+        expect(await service.savedStarts() == [pending[0], pending[0]], "Restoring resends the same start identity and time")
         resumed.disconnect()
+    }
+
+    @MainActor
+    private func testProjectedSpellingFeedbackUsesOnlyTheSubmittedWord() async throws {
+        let (_, player, controller, directory) = try fixture()
+        defer { controller.disconnect(); try? FileManager.default.removeItem(at: directory) }
+        let audio = DesktopCardAudio(controller)
+        let targets = [MiniAudioTarget.word(apple), .word(book)]
+        controller.prefetch(targets, scope: "spelling")
+        try await wait { controller.preparationProgress(for: targets).isReady }
+        var journal: [MiniLocalAudioStart] = []
+        let card = presentation("apple-spelling", automatic: false)
+        audio.present(card, visible: true, muted: false, record: { journal.append($0) }, refresh: { _ in })
+        let wrong = UUID()
+        audio.submitted(apple, id: wrong, didAdvance: false, showing: card, visible: true, muted: false)
+        expect(player.plays == 1 && journal.last?.playback.context == card.context && journal.last?.playback.spellingSubmissionId == nil,
+               "An in-place correction reports automatic pronunciation against the displayed result")
+        audio.submitted(apple, id: wrong, didAdvance: false, showing: card, visible: true, muted: false)
+        expect(journal.count == 1, "A re-render or acknowledgement cannot pronounce the submitted result twice")
+        let next = MiniAudioPresentation(id: "next", word: book, context: card.context, automatic: true, enabled: true, preview: false)
+        let correct = UUID()
+        audio.submitted(apple, id: correct, didAdvance: true, showing: next, visible: true, muted: false)
+        audio.present(next, visible: true, muted: false, record: { journal.append($0) }, refresh: { _ in })
+        expect(player.plays == 2 && journal.last?.playback.spellingSubmissionId == correct && controller.playingTarget == .word(apple),
+               "The newly displayed prompt does not autoplay over the submitted answer")
+        let last = UUID()
+        audio.submitted(book, id: last, didAdvance: true, showing: nil, visible: true, muted: false)
+        expect(player.plays == 3 && journal.last?.playback.spellingSubmissionId == last && controller.playingTarget == .word(book),
+               "Finishing a group plays its last word with the identity of the actual submitted answer")
+        audio.submitted(book, id: UUID(), didAdvance: true, showing: nil, visible: false, muted: false)
+        expect(player.plays == 3 && journal.count == 3, "Hiding the panel cancels the sequence")
+    }
+
+    @MainActor
+    private func testLocalPlaybackUsesPreparedBytesBeforeReturningFromInput() async throws {
+        let (service, player, controller, directory) = try fixture()
+        defer { controller.disconnect(); try? FileManager.default.removeItem(at: directory) }
+        let target = MiniAudioTarget.word(apple)
+        controller.prefetch([target], scope: "prepared")
+        try await wait { controller.preparationProgress(for: [target]).isReady }
+        let events = await service.savedEvents()
+        expect(events == ["request", "file"], "Ready means the audio bytes are already local")
+        var journal: [MiniReviewInput] = []
+        controller.onLocalStart = { journal.append(MiniReviewInput(localAudio: $0)) }
+        controller.update(presentation("automatic"), visible: true, muted: false) { _ in }
+        expect(player.plays == 1 && journal.count == 1, "An automatic visit plays and journals during input dispatch")
+        controller.play(target)
+        expect(player.plays == 2 && journal.count == 2, "A manual replay can immediately interrupt the automatic clip")
+        expect(await service.savedEvents() == events, "Neither starting nor interrupting a prepared clip touches the service")
+        player.canPlay = false
+        controller.play(target)
+        expect(journal.count == 2, "If the player could not start there is no observation")
+        let restored = try JSONDecoder().decode([MiniReviewInput].self, from: JSONEncoder().encode(journal))
+        guard let first = restored.first?.localAudio, let second = restored.last?.localAudio else { preconditionFailure() }
+        expect(first.playback.mode == .automatic && second.playback.mode == .manual &&
+               first.playback.requestId != second.playback.requestId && first.playback.visitId == second.playback.visitId,
+               "The durable FIFO distinguishes both actual sounds in one visit")
+        expect(try await controller.reportLocalStart(first) == 7, "The sender can advance to the acknowledged learning revision")
+        player.canPlay = true
+        let words = (1...20).map { MiniWord(spelling: "term\($0)", meaning: "释义\($0)") }
+        let sentences = words.map { MiniStudySentence(word: $0, english: "Here is \($0.spelling).", chinese: "例句") }
+        var day = windowDay(words, groupTarget: 20, current: words.first)
+        expect(day.addSentences(sentences), "Install the complete group material")
+        let targets = MiniLessonPreparation.audioTargets(for: day)
+        let scope = "study:" + day.id
+        func canEnterGroup() -> Bool {
+            MiniLessonPreparation(day: day, preparingExamples: false, examplesFailed: false, examplesError: nil) {
+                controller.preparationItem(for: $0, scope: scope)
+            }?.readyToStudy == true
+        }
+        controller.prefetch([], scope: scope)
+        expect(!canEnterGroup() && targets.count == 40, "The unopened group still needs all twenty word and sentence pairs")
+        controller.prefetch(targets, scope: scope)
+        try await wait { canEnterGroup() }
+        let readyEvents = await service.savedEvents()
+        controller.update(nil, visible: true, muted: false) { _ in }
+        controller.prefetch([], scope: scope)
+        controller.prefetch(targets, scope: scope)
+        expect(canEnterGroup(), "Visiting the home screen preserves the same day's prepared group")
+        for (index, word) in words.enumerated() {
+            controller.update(MiniAudioPresentation(id: word.spelling, word: word,
+                context: .daily(dayId: "rapid", session: .learning), automatic: true, enabled: true,
+                preview: false, automaticSentence: sentences[index]), visible: true, muted: false) { _ in }
+            expect(controller.playingTarget == .word(word), "Each new card immediately replaces its predecessor")
+        }
+        controller.play(.sentence(sentences[19]))
+        expect(controller.playingTarget == .sentence(sentences[19]), "Manual sentence replay remains immediate after twenty rapid skips")
+        for sentence in sentences {
+            controller.update(MiniAudioPresentation(id: "replay:" + sentence.word.spelling, word: sentence.word,
+                context: .daily(dayId: day.id, session: .learning), automatic: false, enabled: true,
+                preview: false), visible: true, muted: false) { _ in }
+            controller.play(.sentence(sentence))
+            expect(controller.playingTarget == .sentence(sentence), "Every prepared example is still playable synchronously")
+        }
+        expect(await service.savedEvents() == readyEvents, "The whole prepared group can advance without a playback network call")
     }
 
     @MainActor

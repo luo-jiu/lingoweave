@@ -15,6 +15,7 @@ export const miniAiStartSchema = z
     kind: miniAiKindSchema,
     timezone: miniTimezoneSchema,
     dayId: z.string().max(200).optional(),
+    groupId: uuid.optional(),
     attemptId: uuid.optional(),
     word: miniWordSchema.optional(),
     conversationId: z.string().min(1).max(200).default('advisor'),
@@ -25,6 +26,11 @@ export const miniAiStartSchema = z
   })
   .strict()
   .superRefine((input, ctx) => {
+    if (input.groupId && input.kind !== 'writing')
+      ctx.addIssue({
+        code: 'custom',
+        message: 'groupId is reserved for group writing preparation',
+      });
     if (input.kind === 'dialogue') {
       if (
         !input.conversationId.startsWith('dialogue:') ||
@@ -58,8 +64,11 @@ export const miniAiJobSchema = z
     id: uuid,
     requestId: uuid,
     kind: miniAiKindSchema,
+    writingRetryUsed: z.literal(true).optional(),
+    stoppedByTranslationSetting: z.literal(true).optional(),
     status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']),
     dayId: z.string().optional(),
+    groupId: uuid.optional(),
     attemptId: uuid.optional(),
     conversationId: z.string(),
     dialogueStep: z.literal('reflect').optional(),

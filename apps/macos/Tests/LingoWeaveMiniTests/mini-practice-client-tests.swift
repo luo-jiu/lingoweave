@@ -54,7 +54,8 @@ struct MiniPracticeClientTests {
         action.dictationId = UUID()
         action.answer = "  APPLE  "
         let command = MiniStudyCommand(expectedRevision: 8, action: action, occurredAt: Date(timeIntervalSinceReferenceDate: 812345679.125))
-        try client.savePending(command)
+        try FileManager.default.createDirectory(at: client.recoveryDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(command).write(to: client.recoveryDirectory.appending(path: "pending-command.json"))
         let recovered = try client.pendingCommand()
         precondition(recovered?.requestId == command.requestId && recovered?.occurredAt == command.occurredAt)
         precondition(recovered?.action.dictationId == action.dictationId && recovered?.action.answer == "  APPLE  ")
@@ -67,7 +68,7 @@ struct MiniPracticeClientTests {
         let hidden = MiniStudyCommand(expectedRevision: 8,
                                       action: MiniStudyAction(type: .hideCard, target: .daily, word: MiniWord(spelling: "apple", meaning: "苹果")),
                                       occurredAt: Date(timeIntervalSinceReferenceDate: 812345680.125))
-        try client.saveCardHides([hidden])
+        try JSONEncoder().encode([hidden]).write(to: client.recoveryDirectory.appending(path: "visibility-outbox.json"))
         let recoveredHides = try client.pendingCardHides()
         precondition(recoveredHides.first?.requestId == hidden.requestId && recoveredHides.first?.occurredAt == hidden.occurredAt)
         var begin = MiniStudyAction(type: .begin, target: .daily)

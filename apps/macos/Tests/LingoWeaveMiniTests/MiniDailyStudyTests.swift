@@ -341,6 +341,11 @@ struct MiniDailyStudyTests {
         let oldDraft = MiniTranslationAttempt.draftKey(taskId: previousId, revision: id)
         guard let nextId = loaded.currentTranslation?.id else { preconditionFailure("Missing next translation") }
         let activeDraft = MiniTranslationAttempt.draftKey(taskId: nextId)
+        let firstGroup = UUID(), nextGroup = UUID()
+        let skipped = MiniTranslationAttempt.draftKey(taskId: nextId, group: firstGroup)
+        let subsequent = MiniTranslationAttempt.draftKey(taskId: nextId, group: nextGroup)
+        expect([skipped: "还没交卷"][subsequent] == nil && activeDraft != skipped,
+               "Reusing a skipped question number in another group cannot expose its unsent answer")
         expect(loaded.pendingTranslationEdit(in: [oldDraft: "新译文", activeDraft: "下一题草稿"]) == 0
                && loaded.pendingTranslationEdit(in: [oldDraft: raw, activeDraft: "下一题草稿"]) == nil,
                "Pending changes to a previous answer remain distinct from the current unfinished draft")

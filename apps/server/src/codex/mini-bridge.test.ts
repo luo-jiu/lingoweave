@@ -38,6 +38,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     case 'initialize': result = {userAgent:'Codex/0.153.4 test'}; break;
     case 'account/read':
       accountReads++;
+      if (scenario === 'workspace-timeout') {
+        send({id:message.id,error:{code:-32603,message:'workspace routing discovery timed out',data:'private account details'}}); return;
+      }
       if (scenario === 'account-persistent' || (scenario === 'account-transient' && accountReads === 1)) {
         send({id:message.id,error:{code:-32603,message:'temporary workspace error'}}); return;
       }
@@ -128,6 +131,19 @@ test('a late account response cannot override a successful retry in the same chi
   assert.deepEqual(
     (await data.calls()).map((call) => call.method),
     ['initialize', 'account/read', 'account/read', 'model/list'],
+  );
+});
+
+test('workspace discovery timeouts show a network error after a bounded retry without starting a model', async (t) => {
+  const data = await fixture(t, 'workspace-timeout');
+  const message = '连接 Codex 工作区超时。请检查网络连接后重试。';
+  const status = await data.bridge.status();
+  assert.equal(status.available, false);
+  assert.equal(status.error, message);
+  await assert.rejects(data.bridge.prepare(options()), { code: 'CODEX_TIMEOUT', message });
+  assert.deepEqual(
+    (await data.calls()).map((call) => call.method),
+    ['initialize', 'account/read', 'account/read', 'initialize', 'account/read', 'account/read'],
   );
 });
 

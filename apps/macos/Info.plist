@@ -3,23 +3,25 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDisplayName</key>
-    <string>LingoWeave Mini</string>
+    <string>语织</string>
     <key>CFBundleExecutable</key>
-    <string>LingoWeaveMini</string>
+    <string>LingoWeave</string>
     <key>CFBundleIdentifier</key>
-    <string>com.lingoweave.mini</string>
+    <string>com.lingoweave.desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleIconFile</key>
     <string>app-icon.icns</string>
     <key>CFBundleName</key>
-    <string>LingoWeave Mini</string>
+    <string>语织</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LingoWeaveServiceURL</key>
+    <string>http://127.0.0.1:4313</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
 </dict>

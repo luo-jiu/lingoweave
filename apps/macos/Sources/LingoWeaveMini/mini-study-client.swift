@@ -179,12 +179,7 @@ struct MiniAISelection: Codable, Equatable, Sendable {
     var model: String
     var effort: String
 
-    static let initial: Self = {
-        if Bundle.main.object(forInfoDictionaryKey: "LingoWeaveFriendBuild") as? Bool == true {
-            return Self(model: "gpt-6.2-sol", effort: "medium")
-        }
-        return Self(model: "gpt-6.1-sol", effort: "xhigh")
-    }()
+    static let initial = Self(model: "gpt-6.1-sol", effort: "xhigh")
 }
 
 struct MiniStudyAction: Codable, Sendable {
@@ -207,6 +202,7 @@ struct MiniStudyAction: Codable, Sendable {
         case completeReview = "complete_review"
         case markStudied = "mark_studied"
         case completeLearning = "complete_learning"
+        case skipGroupTranslation = "skip_group_translation"
         case addSentences = "add_sentences"
         case translationDraft = "translation_draft"
         case submitTranslation = "submit_translation"
@@ -223,6 +219,8 @@ struct MiniStudyAction: Codable, Sendable {
         case clearSessionPlan = "clear_session_plan"
         case endSession = "end_session"
         case recordCardView = "record_card_view"
+        // Journal discriminator only. The audio service owns the playback endpoint.
+        case localAudioStart = "local_audio_start"
         case recordBrowseViews = "record_browse_views"
         case hideCard = "hide_card"
         case openDictation = "open_dictation"
@@ -244,6 +242,7 @@ struct MiniStudyAction: Codable, Sendable {
     let type: Kind
     let target: Target
     var dayId: String? = nil
+    var groupId: UUID? = nil
     var recordId: UUID? = nil
     var deck: [MiniWord]? = nil
     var timezone: String? = nil
@@ -283,6 +282,10 @@ struct MiniStudyAction: Codable, Sendable {
     var dailyNewGoal: Int? = nil
     var groupSize: Int? = nil
     var visitId: UUID? = nil
+
+    static func skipGroupTranslation(dayId: String, groupId: UUID) -> Self {
+        Self(type: .skipGroupTranslation, target: .daily, dayId: dayId, groupId: groupId)
+    }
 
     static func window(_ type: Kind, dayId: String, session: Session, visit: MiniMemoryWindow.Visit,
                        draft: String) -> Self {
@@ -358,6 +361,26 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
     let cursor: Cursor?
     let windowCursor: WindowCursor?
     let dictationAttemptCount: Int?
+    private(set) var localAudio: MiniLocalAudioStart?
+
+    init(localAudio: MiniLocalAudioStart) {
+        self.localAudio = localAudio
+        id = localAudio.playback.requestId
+        occurredAt = localAudio.occurredAt
+        cursor = nil
+        windowCursor = nil
+        dictationAttemptCount = nil
+        switch localAudio.playback.context {
+        case .daily(let day, let session):
+            action = MiniStudyAction(type: .localAudioStart, target: .daily, dayId: day, session: session)
+        case .translation(let day, let task):
+            action = MiniStudyAction(type: .localAudioStart, target: .daily, dayId: day, taskId: task)
+        case .review(let record):
+            action = MiniStudyAction(type: .localAudioStart, target: .review, recordId: record)
+        case nil:
+            action = MiniStudyAction(type: .localAudioStart, target: .daily)
+        }
+    }
 
     init?(action: MiniStudyAction, practice: MiniDictation, at: Date = .now) {
         guard action.dictationId == practice.id, practice.closedAt == nil else { return nil }
@@ -414,6 +437,8 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
             guard session.phase == .judgment, session.currentJudgment != nil else { return nil }
         case .chooseJudgment:
             guard session.phase == .judgment, session.currentJudgment == nil, action.judgment != nil else { return nil }
+        case .clearJudgment:
+            guard session.currentJudgment != nil else { return nil }
         case .advanceJudgment:
             guard session.phase == .judgment, session.currentJudgment != nil else { return nil }
         case .submitSpelling:
@@ -432,13 +457,15 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
     }
 
     func applies(to action: MiniStudyAction) -> Bool {
-        self.action.target == action.target && self.action.session == action.session
+        if localAudio != nil { return false }
+        return self.action.target == action.target && self.action.session == action.session
             && self.action.recordId == action.recordId && self.action.dayId == action.dayId
     }
 
     /// A late audio/visibility receipt may legitimately advance the database revision.
     /// Only resend when the original study identity and exact input cursor still match.
     func matches(_ snapshot: MiniStudySnapshot) -> Bool {
+        if localAudio != nil { return true }
         guard snapshot.scheduling?.activeProbe == nil else { return false }
         if let dictationAttemptCount, let practice = snapshot.practice?.activeDictation {
             return action.dictationId == practice.id && dictationAttemptCount == practice.attempts.count
@@ -528,10 +555,21 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
         }
     }
 
-    /// Returns false at a boundary whose next card must be assigned by the server.
+    func present(in day: inout MiniDailyDay) {
+        if windowCursor != nil {
+            presentWindow(in: &day)
+        } else if action.target == .daily, action.dayId == day.id, action.session == .review,
+                  day.phase == .review, day.memoryWindow == nil, var review = day.review,
+                  present(in: &review) {
+            day.review = review
+        }
+    }
+
+    /// Versioned daily sessions can project shuffled boundaries from the durable request ID.
     @discardableResult
     func present(in session: inout MiniReviewSession) -> Bool {
         guard cursor == Cursor(session) else { return false }
+        let seed = action.target == .daily && session.usesWindowFlow ? id : nil
         switch action.type {
         case .chooseJudgment:
             guard let judgment = action.judgment else { return false }
@@ -540,14 +578,16 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
             guard let answer = action.answer else { return false }
             guard session.submitSpelling(answer, at: occurredAt, advanceLegacySkip: false) else { return false }
             if action.advanceAfterCorrect == true, session.spellingState == .readyToAdvance,
-               session.hasKnownNextSpelling {
-                return session.advanceSpelling()
+               seed != nil || session.hasKnownNextSpelling {
+                return session.advanceSpelling(seed: seed)
             }
             return true
         case .advanceJudgment:
-            return session.hasKnownNextJudgment && session.advanceJudgment(markWrong: action.markWrong == true, at: occurredAt)
+            guard session.hasKnownNextJudgment || seed != nil else { return false }
+            return session.advanceJudgment(markWrong: action.markWrong == true, at: occurredAt, seed: seed)
         case .advanceSpelling:
-            return session.hasKnownNextSpelling && session.advanceSpelling()
+            guard session.hasKnownNextSpelling || seed != nil else { return false }
+            return session.advanceSpelling(seed: seed)
         default: return false
         }
     }
@@ -566,7 +606,7 @@ final class MiniClientFileWriter<Value: Sendable>: Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let io = DispatchQueue(label: "com.lingoweave.mini.client-files", qos: .userInitiated)
+    private let io = DispatchQueue(label: "com.lingoweave.desktop.client-files", qos: .userInitiated)
     private let write: @Sendable (Value) throws -> Void
 
     init(write: @escaping @Sendable (Value) throws -> Void) { self.write = write }
@@ -636,7 +676,6 @@ final class MiniClientFileWriter<Value: Sendable>: Sendable {
     }
 }
 
-typealias MiniReviewJournal = MiniClientFileWriter<[MiniReviewInput]>
 
 struct MiniStudyImport: Codable, Sendable {
     let requestId: UUID
@@ -686,24 +725,48 @@ struct MiniStudyClient: Sendable {
     private let legacyDirectory: URL
 
     init(baseURL: URL? = nil, tokenFile: URL? = nil, legacyDirectory: URL? = nil) {
-        let bundle = Bundle.main
-        let directory = legacyDirectory ?? URL.applicationSupportDirectory
-            .appending(path: bundle.bundleIdentifier ?? "com.lingoweave.mini", directoryHint: .isDirectory)
+        let directory = legacyDirectory ?? MiniApplicationSupport.directory
         self.legacyDirectory = directory
-        #if DEBUG
-        let defaultURL = "http://127.0.0.1:4311"
-        #else
-        let defaultURL = "http://127.0.0.1:4312"
-        #endif
-        let configuredURL = bundle.object(forInfoDictionaryKey: "LingoWeaveServiceURL") as? String
-        self.baseURL = baseURL ?? URL(string: configuredURL ?? defaultURL) ?? URL(fileURLWithPath: "/invalid-mini-service")
-        let configuredToken = bundle.object(forInfoDictionaryKey: "LingoWeaveServiceTokenPath") as? String
-        self.tokenFile = tokenFile ?? configuredToken.map { URL(fileURLWithPath: $0) }
-            ?? directory.appending(path: "service/token")
+        self.baseURL = baseURL ?? Self.desktopServiceURL
+        self.tokenFile = tokenFile ?? directory.appending(path: "service/token")
+    }
+
+    private static var desktopServiceURL: URL {
+        let raw = ProcessInfo.processInfo.environment["LINGOWEAVE_DESKTOP_PORT"] ?? "4313"
+        guard let port = Int(raw), (1024...65535).contains(port), !(4310...4312).contains(port) else {
+            return URL(fileURLWithPath: "/invalid-desktop-port")
+        }
+        return URL(string: "http://127.0.0.1:\(port)")!
     }
 
     func snapshot() async throws -> MiniStudySnapshot {
         try await request(path: "snapshot", body: Optional<Data>.none)
+    }
+
+    func ensureBundledService() async throws {
+        // An injected test or alternate endpoint must never start a personal service.
+        let bundle = Bundle.main
+        guard bundle.object(forInfoDictionaryKey: "LingoWeaveServiceURL") != nil,
+              baseURL == Self.desktopServiceURL, baseURL.scheme == "http",
+              let resource = bundle.resourceURL else { throw MiniStudyClientError.unavailable }
+        let service = resource.appending(path: "service", directoryHint: .isDirectory)
+        let node = service.appending(path: "runtime/node")
+        guard FileManager.default.isExecutableFile(atPath: node.path) else { throw MiniStudyClientError.unavailable }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let launcher = Process()
+            launcher.executableURL = node
+            launcher.arguments = [service.appending(path: "scripts/mini-service.mjs").path]
+            launcher.currentDirectoryURL = service
+            launcher.standardOutput = FileHandle.nullDevice
+            launcher.standardError = FileHandle.nullDevice
+            launcher.terminationHandler = { process in
+                if process.terminationStatus == 0 { continuation.resume() }
+                else { continuation.resume(throwing: MiniStudyClientError.unavailable) }
+            }
+            do { try launcher.run() }
+            catch { continuation.resume(throwing: MiniStudyClientError.unavailable) }
+        }
     }
 
     func planPreview(deck: [MiniWord], timezone: String = TimeZone.current.identifier) async throws -> MiniStudySnapshot {
@@ -856,15 +919,13 @@ struct MiniStudyClient: Sendable {
         try writePrivate(JSONEncoder().encode(receipt), to: legacyDirectory.appending(path: "migration-backup/import-receipt.json"))
     }
 
-    static let reviewJournal = MiniReviewJournal { try MiniStudyClient().saveReviewInputs($0) }
     static let draftJournal = MiniClientFileWriter<[String: String]> { try MiniStudyClient().saveDrafts($0) }
 
-    func persistPending(_ command: MiniStudyCommand) async throws {
-        try await Self.reviewJournal.perform { try self.savePending(command) }
-    }
-
-    func releasePending(_ id: UUID) async throws {
-        try await Self.reviewJournal.perform { try self.clearPending(requestId: id) }
+    func clearAdoptedInputs() throws {
+        for name in ["pending-command.json", "review-inputs.json", "visibility-outbox.json"] {
+            do { try FileManager.default.removeItem(at: recoveryDirectory.appending(path: name)) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
+        }
     }
 
     func pendingReviewInputs() throws -> [MiniReviewInput] {
@@ -872,23 +933,8 @@ struct MiniStudyClient: Sendable {
         return try readIfPresent(file).map { try JSONDecoder().decode([MiniReviewInput].self, from: $0) } ?? []
     }
 
-    func saveReviewInputs(_ inputs: [MiniReviewInput]) throws {
-        let file = legacyDirectory.appending(path: "service-client/review-inputs.json")
-        try writePrivate(JSONEncoder().encode(inputs), to: file)
-    }
-
     func pendingCommand() throws -> MiniStudyCommand? {
         try readIfPresent(pendingFile).map { try JSONDecoder().decode(MiniStudyCommand.self, from: $0) }
-    }
-
-    func savePending(_ command: MiniStudyCommand) throws {
-        try writePrivate(JSONEncoder().encode(command), to: pendingFile)
-    }
-
-    func clearPending(requestId: UUID? = nil) throws {
-        if let requestId, let existing = try pendingCommand(), existing.requestId != requestId { return }
-        do { try FileManager.default.removeItem(at: pendingFile) }
-        catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
     func loadDrafts() throws -> [String: String] {
@@ -906,10 +952,6 @@ struct MiniStudyClient: Sendable {
             throw MiniStudyClientError.invalidResponse
         }
         return commands
-    }
-
-    func saveCardHides(_ commands: [MiniStudyCommand]) throws {
-        try writePrivate(JSONEncoder().encode(commands), to: recoveryDirectory.appending(path: "visibility-outbox.json"))
     }
 
     func pendingBrowseViews() throws -> [MiniStudyCommand] {

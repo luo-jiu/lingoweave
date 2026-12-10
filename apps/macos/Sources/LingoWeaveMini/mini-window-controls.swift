@@ -7,11 +7,41 @@ struct MiniWindowCommands {
     let advance: (Bool?) -> Void
     let saveDraft: () -> Void
     var markFamiliar: (() -> Void)? = nil
+    var familiarHint = "已认识 · 直接加入本组拼写，之后仍要翻译"
+}
+
+/// The card only needs the currently visible prompt. Learning facts stay in the session.
+struct MiniWindowFace {
+    let word: MiniWord
+    let stage: Int
+    let initial: Bool?
+    let showsFullCard: Bool
+    let completedStages: Int
+    var canCorrect: Bool
+    var advancesAutomatically: Bool
+    var awaitingConfirmation: Bool { stage > 0 && initial != nil }
+}
+
+extension MiniMemoryWindow.Visit {
+    var face: MiniWindowFace {
+        MiniWindowFace(word: word, stage: stage, initial: initial, showsFullCard: showsFullCard,
+                       completedStages: completedStages, canCorrect: canCorrect,
+                       advancesAutomatically: advancesAutomatically)
+    }
 }
 
 struct MiniWindowControls: View {
-    let visit: MiniMemoryWindow.Visit
+    let visit: MiniWindowFace
     let commands: MiniWindowCommands?
+
+    init(visit: MiniMemoryWindow.Visit, commands: MiniWindowCommands?) {
+        self.init(face: visit.face, commands: commands)
+    }
+
+    init(face: MiniWindowFace, commands: MiniWindowCommands?) {
+        visit = face
+        self.commands = commands
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -21,8 +51,8 @@ struct MiniWindowControls: View {
                         guard visit.initial == nil else { return }
                         markFamiliar()
                     }
-                    .help("已认识 · 直接加入本组拼写，之后仍要翻译")
-                    .accessibilityHint("直接加入本组拼写，之后仍要翻译")
+                    .help(commands?.familiarHint ?? "")
+                    .accessibilityHint(commands?.familiarHint ?? "")
                     .accessibilityIdentifier("windowFamiliar")
                 }
                 MiniStudyIconButton(title: "记住了", systemImage: "checkmark", prominent: true) {

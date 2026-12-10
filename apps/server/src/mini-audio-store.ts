@@ -44,6 +44,7 @@ const pendingSchema = z.object({
   input: z.unknown(),
   receipt: miniAudioPlaybackReceiptSchema,
   command: miniCommandSchema.nullable(),
+  observedAt: z.number().finite().optional(),
 });
 export type AudioGenerationInput = z.infer<typeof inputSchema>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -316,13 +317,14 @@ export class MiniAudioStore {
   }
   authorization(
     input: MiniAudioPlayback,
+    observedAt?: number,
   ): { receipt: MiniAudioPlaybackReceipt; command: MiniCommand | null } | null {
     const row = this.db
       .prepare('SELECT hash,body FROM audio_authorizations WHERE id=?')
       .get(input.requestId);
     if (!row) return null;
     const value = z.object({ hash: z.string(), body: z.string() }).parse(row);
-    if (value.hash !== hash(input))
+    if (value.hash !== hash(observedAt === undefined ? input : { input, observedAt }))
       throw new LearningError('REQUEST_CONFLICT', '相同播放请求不能用于不同词卡或音频。');
     const pending = pendingSchema.parse(JSON.parse(value.body));
     const saved = this.raw().playbacks.find((item) => item.id === pending.receipt.id);
@@ -331,32 +333,39 @@ export class MiniAudioStore {
   prepareAuthorization(
     input: MiniAudioPlayback,
     command: MiniCommand | null,
+    observedAt?: number,
   ): MiniAudioPlaybackReceipt {
-    return this.atomic(() => {
-      const previous = this.authorization(input);
-      if (previous) return previous.receipt;
-      const receipt: MiniAudioPlaybackReceipt = {
-        id: randomUUID(),
-        requestId: input.requestId,
-        assetId: input.assetId,
-        visitId: input.visitId,
-        status: 'authorized',
-        authorizedAt: swiftTime(this.now()),
-        startedAt: null,
-        learningRevision: null,
-      };
-      this.db
-        .prepare('INSERT INTO audio_authorizations(id,hash,body) VALUES(?,?,?)')
-        .run(input.requestId, hash(input), JSON.stringify({ input, receipt, command }));
-      return receipt;
-    });
+    const receipt: MiniAudioPlaybackReceipt = {
+      id: randomUUID(),
+      requestId: input.requestId,
+      assetId: input.assetId,
+      visitId: input.visitId,
+      status: 'authorized',
+      authorizedAt: swiftTime(this.now()),
+      startedAt: null,
+      learningRevision: null,
+    };
+    const inserted = this.db
+      .prepare(
+        'INSERT INTO audio_authorizations(id,hash,body) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING',
+      )
+      .run(
+        input.requestId,
+        hash(observedAt === undefined ? input : { input, observedAt }),
+        JSON.stringify({ input, receipt, command, observedAt }),
+      );
+    if (inserted.changes) return receipt;
+    const previous = this.authorization(input, observedAt);
+    if (!previous) throw new LearningError('AUDIO_PLAYBACK_NOT_FOUND', '找不到已保存的播放请求。');
+    return previous.receipt;
   }
   pendingAuthorizations() {
+    const confirmed = new Set(this.raw().playbacks.map((receipt) => receipt.id));
     return this.db
       .prepare('SELECT body FROM audio_authorizations')
       .all()
       .map((row) => pendingSchema.parse(JSON.parse(bodyRow.parse(row).body)))
-      .filter((item) => !this.raw().playbacks.some((saved) => saved.id === item.receipt.id));
+      .filter((item) => !confirmed.has(item.receipt.id));
   }
   confirmAuthorization(id: string, revision: number | null): MiniAudioPlaybackReceipt {
     return this.atomic((state) => {
@@ -367,6 +376,10 @@ export class MiniAudioStore {
       const previous = state.playbacks.find((item) => item.id === value.receipt.id);
       if (previous) return previous;
       value.receipt.learningRevision = revision;
+      if (value.observedAt !== undefined) {
+        value.receipt.startedAt = value.observedAt;
+        value.receipt.status = 'started';
+      }
       state.playbacks.push(value.receipt);
       return value.receipt;
     });

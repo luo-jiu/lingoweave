@@ -37,6 +37,10 @@ struct MiniLessonPreparation: Equatable, Sendable {
     let steps: [Step]
     let groupTarget: Int?
 
+    static func audioTargets(for day: MiniDailyDay) -> [MiniAudioTarget] {
+        (day.reviewWords + day.preparationWords).map { .word($0) } + day.sentences.map { .sentence($0) }
+    }
+
     init?(day: MiniDailyDay, preparingExamples: Bool, examplesFailed: Bool, examplesError: String?,
           audioItem: (MiniAudioTarget) -> MiniAudioPreparationItem) {
         let words = day.preparationWords

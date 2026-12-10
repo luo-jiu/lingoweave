@@ -221,10 +221,16 @@ export class CodexTransport {
       clearTimeout(pending.timer);
       this.pending.delete(message.id);
       if (message.error) {
+        const workspaceTimedOut =
+          pending.method === 'account/read' &&
+          message.error.code === -32603 &&
+          /\bworkspace routing discovery timed out\b/i.test(message.error.message);
         pending.reject(
           new CodexError(
-            'CODEX_REQUEST_FAILED',
-            `Codex 拒绝了 ${pending.method} 请求（RPC ${message.error.code}）。`,
+            workspaceTimedOut ? 'CODEX_TIMEOUT' : 'CODEX_REQUEST_FAILED',
+            workspaceTimedOut
+              ? '连接 Codex 工作区超时。请检查网络连接后重试。'
+              : `Codex 拒绝了 ${pending.method} 请求（RPC ${message.error.code}）。`,
             message.error.code,
           ),
         );

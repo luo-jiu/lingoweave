@@ -5,18 +5,21 @@ import {
   miniAudioRequestSchema,
   miniAudioPlaybackSchema,
   miniAudioPlaybackStartSchema,
+  miniLocalAudioStartSchema,
   miniAudioTargetSchema,
   type MiniAudioAsset,
   type MiniAudioContext,
   type MiniAudioPlayback,
   type MiniAudioPlaybackReceipt,
   type MiniAudioPlaybackStart,
+  type MiniLocalAudioStart,
   type MiniAudioProfile,
   type MiniAudioRequest,
   type MiniAudioResult,
   type MiniAudioTarget,
   type MiniCommand,
   type MiniReviewSession,
+  type MiniSnapshot,
   type MiniWord,
 } from '@lingoweave/contracts';
 import { LearningError } from './learning-store.js';
@@ -404,8 +407,7 @@ export class MiniAudioService {
       throw new LearningError('AUDIO_ASSET_INVALID', '音频文件缺失或损坏，请重新生成。', 404);
     }
   }
-  private actual(context?: MiniAudioContext) {
-    const state = this.study.snapshot();
+  private actual(state: MiniSnapshot, context?: MiniAudioContext) {
     const taskId = context?.target === 'daily' ? context.taskId : undefined;
     const practice = state.practice.dictations.find(
       (item) => item.id === state.practice.activeDictationId && item.closedAt === undefined,
@@ -575,13 +577,51 @@ export class MiniAudioService {
     return null;
   }
   authorize(raw: MiniAudioPlayback): MiniAudioPlaybackReceipt {
-    const input = miniAudioPlaybackSchema.parse(raw),
-      previous = this.store.authorization(input);
+    return this.validatePlayback(miniAudioPlaybackSchema.parse(raw));
+  }
+  // Locally prepared audio has already begun. The client journals this event between
+  // the surrounding study actions and retries the same envelope after a lost response.
+  reportLocalStart(raw: MiniLocalAudioStart): MiniAudioPlaybackReceipt {
+    const { playback, occurredAt } = miniLocalAudioStartSchema.parse(raw);
+    const asset = this.store.asset(playback.assetId);
+    if (occurredAt < asset.createdAt - 2 || occurredAt > swiftTime(this.now()) + 300)
+      throw new LearningError('AUDIO_PLAYBACK_TIME_INVALID', '播放时间与音频资料不符。', 400);
+    try {
+      return this.validatePlayback(playback, occurredAt, asset);
+    } catch (error) {
+      // Another window can close a group or start an independent probe. The actual
+      // sound still happened. Preserve the observation without crediting a new prompt.
+      if (
+        !(error instanceof LearningError) ||
+        !['AUDIO_TARGET_CHANGED', 'AUDIO_AUTOPLAY_FORBIDDEN', 'AUDIO_PROBE_ACTIVE'].includes(
+          error.code,
+        )
+      )
+        throw error;
+      return this.authorizeCommand(playback, null, occurredAt);
+    }
+  }
+  private validatePlayback(
+    input: MiniAudioPlayback,
+    observedAt?: number,
+    preparedAsset?: MiniAudioAsset,
+  ): MiniAudioPlaybackReceipt {
+    const previous = this.store.authorization(input, observedAt);
     if (previous) {
+      if (observedAt !== undefined && previous.receipt.status === 'started')
+        return previous.receipt;
       if (previous.command) {
         const saved = this.study.commandReceipt(previous.command.requestId);
         if (saved) return this.store.confirmAuthorization(input.requestId, saved.revision);
-        const state = this.study.aiCommand(previous.command);
+        if (
+          observedAt !== undefined &&
+          previous.command.expectedRevision !== this.study.snapshot().revision
+        )
+          return this.store.confirmAuthorization(input.requestId, null);
+        const state = this.study.aiCommand(
+          previous.command,
+          observedAt === undefined ? {} : { localAudio: true },
+        );
         return this.store.confirmAuthorization(input.requestId, state.revision);
       }
       return this.store.confirmAuthorization(input.requestId, null);
@@ -593,7 +633,7 @@ export class MiniAudioService {
       )
     )
       throw new LearningError('AUDIO_PROBE_ACTIVE', '请先结束独立检验，再试听答案音频。');
-    const asset = this.store.asset(input.assetId);
+    const asset = preparedAsset ?? this.store.asset(input.assetId);
     validateDuration(asset.target, asset.durationSeconds);
     if (input.spellingSubmissionId) {
       const result = this.study.spellingSubmission(input.spellingSubmissionId);
@@ -613,25 +653,29 @@ export class MiniAudioService {
       )
         throw new LearningError('AUDIO_TARGET_CHANGED', '这条拼写结果已变化，未播放旧音频。');
       const { target, dayId, recordId, session, word } = result.action;
-      return this.authorizeCommand(input, {
-        requestId: stableId(`${input.requestId}:audio-help`),
-        expectedRevision: state.revision,
-        action: {
-          type: 'record_exposure',
-          target,
-          dayId,
-          recordId,
-          session,
-          word,
-          kind: 'potentialHelp',
-          source: 'audio',
-          audioKind: 'word',
-          spellingResultAt: result.occurredAt,
-          focusIds: [],
+      return this.authorizeCommand(
+        input,
+        {
+          requestId: stableId(`${input.requestId}:audio-help`),
+          expectedRevision: state.revision,
+          action: {
+            type: 'record_exposure',
+            target,
+            dayId,
+            recordId,
+            session,
+            word,
+            kind: 'potentialHelp',
+            source: 'audio',
+            audioKind: 'word',
+            spellingResultAt: result.occurredAt,
+            focusIds: [],
+          },
         },
-      });
+        observedAt,
+      );
     }
-    let actual = this.actual(input.context);
+    let actual = this.actual(state, input.context);
     if (
       input.context?.target === 'daily' &&
       input.context.taskId &&
@@ -677,7 +721,7 @@ export class MiniAudioService {
     const command: MiniCommand | null = actual
       ? {
           requestId: stableId(`${input.requestId}:audio-help`),
-          expectedRevision: this.study.snapshot().revision,
+          expectedRevision: state.revision,
           action: {
             type: 'record_exposure',
             ...actual.context,
@@ -696,11 +740,18 @@ export class MiniAudioService {
           },
         }
       : null;
-    return this.authorizeCommand(input, command);
+    return this.authorizeCommand(input, command, observedAt);
   }
-  private authorizeCommand(input: MiniAudioPlayback, command: MiniCommand | null) {
-    this.store.prepareAuthorization(input, command);
-    const revision = command ? this.study.aiCommand(command).revision : null;
+  private authorizeCommand(
+    input: MiniAudioPlayback,
+    command: MiniCommand | null,
+    observedAt?: number,
+  ) {
+    if (command && observedAt !== undefined) command.occurredAt = observedAt;
+    this.store.prepareAuthorization(input, command, observedAt);
+    const revision = command
+      ? this.study.aiCommand(command, observedAt === undefined ? {} : { localAudio: true }).revision
+      : null;
     return this.store.confirmAuthorization(input.requestId, revision);
   }
   started(raw: MiniAudioPlaybackStart) {

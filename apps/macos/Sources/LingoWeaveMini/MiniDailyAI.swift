@@ -22,11 +22,13 @@ enum MiniDailyAI {
         }
     }
 
-    static func preparationKind(for day: MiniDailyDay) -> MiniAIJob.Kind? {
+    static func preparationKind(for day: MiniDailyDay, skipTranslation: Bool = false) -> MiniAIJob.Kind? {
         guard day.archivedAt == nil, !day.paused, day.phase != .finished, day.writingRequired != false else { return nil }
-        if day.flow != nil, day.phase == .translation, day.currentTranslation == nil { return .writing }
+        if day.flow != nil, day.phase == .translation, day.needsWritingPreparation { return .writing }
         if !day.wordsToPrepare.isEmpty { return .prepare }
-        if day.phase == .translation, day.currentTranslation == nil { return .writing }
+        guard !skipTranslation || day.phase == .translation else { return nil }
+        if day.flow != nil, day.needsWritingPreparation { return .writing }
+        if day.flow == nil, day.phase == .translation, day.currentTranslation == nil { return .writing }
         return nil
     }
 }

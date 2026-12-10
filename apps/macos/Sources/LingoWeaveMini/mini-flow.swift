@@ -133,10 +133,12 @@ struct MiniLearningFlow: Codable, Equatable, Sendable {
         let finishedAt: Date
         let spelling: MiniReviewSession
         let translationAttemptIds: [UUID]
+        var translationSkipped: Bool? = nil
     }
     struct Completion: Codable, Equatable, Sendable {
         let word: MiniWord
-        let attemptId: UUID
+        let attemptId: UUID?
+        var groupId: UUID? = nil
         let at: Date
         let date: String
     }
@@ -153,6 +155,7 @@ struct MiniLearningFlow: Codable, Equatable, Sendable {
     let groupStartedAt: Date
     let groupTarget: Int
     var groupWords: [MiniWord]
+    var writingDrafts: [MiniWritingPrompt]? = nil
     var translationWords: [MiniWord]
     let groups: [Group]
     let completed: [Completion]

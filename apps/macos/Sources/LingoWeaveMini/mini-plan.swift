@@ -16,6 +16,7 @@ struct MiniLongTermPlan: Codable, Equatable, Sendable {
     var newWordLimit: Int
     var dailyNewGoal: Int? = nil
     var groupSize: Int? = nil
+    var skipTranslation: Bool? = nil
 
     var budget: MiniPlanBudget { .init(wordLimit: wordLimit, newWordLimit: newWordLimit,
                                      dailyNewGoal: dailyNewGoal, groupSize: groupSize) }

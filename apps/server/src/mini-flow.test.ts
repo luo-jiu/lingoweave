@@ -18,6 +18,7 @@ import {
   currentMiniWindow,
   currentLearningWord,
   currentTranslation,
+  makeReview,
   miniCandidates,
   miniPreparationWords,
   miniWritingWords,
@@ -671,23 +672,27 @@ test('v2 a depleted small book finishes a short group without waiting for nonexi
   assert.equal(f.day().flow?.goalReached, false);
 });
 
-test('v2 cannot publish a writing target before its three memory stages pass', () => {
+test('v2 accepts independent writing material during memory without assigning a translation target', () => {
   const f = fixture();
   const word = f.visit().word;
-  assert.throws(() =>
-    f.act({
-      ...f.ctx(),
-      type: 'publish_writing',
-      prompts: [
-        {
-          id: randomUUID(),
-          sentence: { word, english: 'Independent prompt.', chinese: '独立练习题。' },
-          direction: 'englishToChinese',
-          focusIds: [],
-        },
-      ],
-    }),
+  f.act({
+    ...f.ctx(),
+    type: 'publish_writing',
+    prompts: [
+      {
+        id: randomUUID(),
+        sentence: { word, english: 'Independent prompt.', chinese: '独立练习题。' },
+        direction: 'englishToChinese',
+        focusIds: [],
+      },
+    ],
+  });
+  assert.deepEqual(
+    f.day().flow?.writingDrafts?.map((item) => item.sentence.word),
+    [word],
   );
+  assert.deepEqual(f.day().writingPrompts, []);
+  assert.deepEqual(f.day().translation, []);
   assert.equal(f.day().flow?.translationWords.length, 0);
 });
 
@@ -980,4 +985,55 @@ test('the current translation group allows revisions without repeating completio
     report().entries.find((entry) => entry.attemptId === first.id),
     reviewed,
   );
+});
+
+test('standalone review shuffles first and retry spelling rounds using the navigation request ID', () => {
+  const words = ['red', 'blue', 'green', 'white'].map((spelling) => ({
+    spelling,
+    meaning: spelling,
+    phonetic: '',
+  }));
+  const id = '15677546-91ab-4ea6-a214-143d341a7091';
+  const state = miniSnapshotSchema.parse({
+    schemaVersion: 1,
+    revision: 0,
+    imported: true,
+    ledger: { days: [] },
+    reviewHistory: [],
+    reviewRecord: {
+      id,
+      session: makeReview(words),
+      paused: false,
+      continuedToLearning: false,
+      nextWordIndex: 4,
+    },
+  });
+  const session = state.reviewRecord!.session;
+  const firstSeed = '12345678-abcd-4abc-8321-0123456789ab';
+  const nextSeed = '87654321-abcd-4abc-8321-0123456789ab';
+  let at = 820000000;
+  const act = (action: Parameters<typeof applyMiniAction>[1], seed: string) =>
+    applyMiniAction(state, action, ++at, 'Asia/Shanghai', undefined, seed);
+  for (const word of words) {
+    const ctx = { target: 'review' as const, recordId: id, word };
+    act({ ...ctx, type: 'choose_judgment', judgment: 'clear' }, firstSeed);
+    act({ ...ctx, type: 'advance_judgment', markWrong: false }, firstSeed);
+  }
+  assert.deepEqual(session.spellingRounds?.[0]?.order, [3, 0, 2, 1]);
+  for (const word of [...session.queue]) {
+    const ctx = { target: 'review' as const, recordId: id, word };
+    act({ ...ctx, type: 'submit_spelling', answer: 'wrong', advanceOnCorrect: false }, nextSeed);
+    act(
+      {
+        ...ctx,
+        type: 'submit_spelling',
+        answer: word.spelling,
+        advanceOnCorrect: false,
+        advanceAfterCorrect: true,
+      },
+      nextSeed,
+    );
+  }
+  assert.deepEqual(session.spellingRounds?.[1]?.order, [2, 3, 1, 0]);
+  validateMiniFacts(state);
 });

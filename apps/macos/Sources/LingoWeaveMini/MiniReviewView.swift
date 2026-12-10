@@ -10,13 +10,16 @@ struct MiniReviewCommands {
     var openDictation: (() -> Void)? = nil
     var clearJudgment: (() -> Void)? = nil
     var presentedSession: MiniReviewSession? = nil
+    var canFinishWhileSaving = false
 }
 
 struct MiniReviewView: View {
     @Binding var session: MiniReviewSession
-    var onFinish: () -> Void
+    var onFinish: (() -> Void)?
     var finishTitle = "Review complete"
     var finishLabel = "Start study"
+    var finishStatus: String? = nil
+    var onSkipTranslation: (() -> Void)? = nil
     var groupIndex: Int? = nil
     var sentenceForWord: (MiniWord) -> MiniStudySentence? = { _ in nil }
     var playWord: (MiniWord) -> Void = { _ in }
@@ -25,7 +28,6 @@ struct MiniReviewView: View {
     var commands: MiniReviewCommands? = nil
     var saving = false
     @State private var hiddenSpellingReferenceAt: Int?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.miniCardTextSize) private var cardTextSize
     @Environment(\.miniStudyAppearance) private var appearance
 
@@ -33,7 +35,10 @@ struct MiniReviewView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if displayed.totalCount > 0 { progressDots }
+            if displayed.totalCount > 0 {
+                MiniCardProgress(total: displayed.totalCount, remaining: displayed.remainingCount,
+                                 judging: displayed.phase == .judgment, groupIndex: groupIndex) { displayed.progressDots }
+            }
 
             GeometryReader { area in
                 ScrollView {
@@ -53,113 +58,6 @@ struct MiniReviewView: View {
         }
     }
 
-    private var progressDots: some View {
-        let total = displayed.totalCount
-        let markerWidth: CGFloat = displayed.phase == .judgment ? 9 : 11
-        let markersWidth = CGFloat(total) * markerWidth + CGFloat(total - 1) * 7
-        let groupLabel = groupIndex.map {
-            Text("\($0)")
-                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-                .help("第 \($0) 组")
-                .accessibilityLabel("第 \($0) 组")
-        }
-        return HStack(spacing: 8) {
-            groupLabel
-            GeometryReader { area in
-                if markersWidth <= area.size.width {
-                    let dots = displayed.progressDots
-                    HStack(spacing: 7) {
-                        ForEach(dots.indices, id: \.self) { index in
-                            let state = dots[index].state
-                            progressMarker(state)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel("第 \(index + 1) 个词")
-                                .accessibilityValue(progressLabel(state))
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    let done = total - displayed.remainingCount
-                    HStack(spacing: 8) {
-                        ProgressView(value: Double(done), total: Double(total))
-                            .progressViewStyle(.linear).tint(.secondary)
-                        Text("\(done) / \(total)").font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary).fixedSize()
-                    }
-                    .frame(maxHeight: .infinity)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("本轮进度")
-                    .accessibilityValue("已完成 \(done) 个，共 \(total) 个词")
-                }
-            }
-            .frame(height: 16)
-            // Matching side widths keep the markers centered on the card at every group number.
-            groupLabel?.hidden().accessibilityHidden(true)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("本组进度")
-    }
-
-    @ViewBuilder
-    private func progressMarker(_ state: MiniReviewProgressDot.State) -> some View {
-        if displayed.phase != .judgment {
-            let shape = SpellingProgressShape(triangleAmount: state == .current ? 1 : 0)
-            let passedColor = appearance.isSimple ? Color.primary : .green
-            let strokeColor = switch state {
-            case .passed: passedColor
-            case .current: Color.primary
-            case .repeatNext: appearance.isSimple ? Color.primary.opacity(0.55) : .red
-            case .pending, .capped: Color.primary.opacity(0.55)
-            }
-            shape.fill(passedColor)
-                .opacity(state == .passed ? 1 : 0)
-                .overlay {
-                    shape.stroke(
-                        strokeColor,
-                        style: StrokeStyle(lineWidth: 1.25, lineJoin: .round,
-                                           dash: appearance.isSimple && state == .repeatNext ? [2, 1.5] : [])
-                    )
-                }
-                .frame(width: 11, height: 11)
-                .animation(reduceMotion || appearance.isSimple ? nil : .easeInOut(duration: 0.16), value: state)
-        } else {
-            judgmentDot(state).frame(width: 9, height: 9)
-        }
-    }
-
-    @ViewBuilder
-    private func judgmentDot(_ state: MiniReviewProgressDot.State) -> some View {
-        switch state {
-        case .current:
-            Circle().fill(.primary)
-        case .passed:
-            if appearance.isSimple {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 8, weight: .semibold)).foregroundStyle(.primary)
-            } else {
-                Circle().strokeBorder(.green, lineWidth: 1.5)
-            }
-        case .repeatNext:
-            if appearance.isSimple {
-                Circle().strokeBorder(.secondary, style: StrokeStyle(lineWidth: 1.25, dash: [2, 1.5]))
-            } else {
-                Circle().strokeBorder(.red, lineWidth: 1.5)
-            }
-        case .pending, .capped:
-            Circle().strokeBorder(.secondary, lineWidth: 1.5)
-        }
-    }
-
-    private func progressLabel(_ state: MiniReviewProgressDot.State) -> String {
-        switch state {
-        case .current: "当前词"
-        case .passed: "已通过"
-        case .repeatNext: "下一轮继续"
-        case .pending: "未轮到"
-        case .capped: displayed.phase == .judgment ? "已达到判断次数上限" : "本轮已跳过"
-        }
-    }
-
     @ViewBuilder
     private func content(viewportHeight: CGFloat) -> some View {
         switch displayed.phase {
@@ -170,8 +68,21 @@ struct MiniReviewView: View {
         case .finished:
             VStack(spacing: 12) {
                 Text(displayed.spellingSkips?.isEmpty == false ? "Round complete" : finishTitle).font(.headline)
-                Button(finishLabel, action: onFinish)
-                    .miniStudyButton(prominent: true).disabled(saving)
+                if let finishStatus { Text(finishStatus).font(.caption).foregroundStyle(.secondary) }
+                HStack(spacing: 8) {
+                    if let onSkipTranslation {
+                        Button("跳过本组翻译", action: onSkipTranslation)
+                            .miniStudyButton()
+                            .help("仅跳过本组翻译")
+                            .accessibilityLabel("跳过本组翻译")
+                            .accessibilityIdentifier("skipGroupTranslation")
+                    }
+                    if let onFinish {
+                        Button(finishLabel, action: onFinish)
+                            .miniStudyButton(prominent: true)
+                    }
+                }
+                .disabled(saving && commands?.canFinishWhileSaving != true)
             }
         }
     }
@@ -230,6 +141,200 @@ struct MiniReviewView: View {
         let showingReference = skipped || (correcting
             && hiddenSpellingReferenceAt != displayed.spellingAttempts.count
             && displayed.lastSpellingAttempt?.answer == draft.wrappedValue)
+        let edits = Binding<String>(get: { correcting && showingReference ? "" : draft.wrappedValue }, set: { value in
+            if correcting { hiddenSpellingReferenceAt = displayed.spellingAttempts.count }
+            draft.wrappedValue = value
+        })
+        return MiniSpellingCard(word: word, viewportHeight: viewportHeight, accepted: accepted,
+                                skipped: skipped, showingReference: showingReference,
+                                underlineError: displayed.lastSpellingAttempt?.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
+                                advanceSpelling: advanceSpelling) {
+            ReviewAnswerField(text: edits, selectOnFocus: correcting && showingReference,
+                              onSubmit: submitSpelling, accepted: accepted, incorrect: showingReference,
+                              inputLocked: skipped, beganComposition: {
+                if correcting && showingReference {
+                    edits.wrappedValue = ""
+                }
+            })
+        }
+        .onChange(of: draft.wrappedValue) { _, current in
+            if correcting, current != displayed.lastSpellingAttempt?.answer {
+                hiddenSpellingReferenceAt = displayed.spellingAttempts.count
+            }
+        }
+    }
+
+    /// Returns true when the rejected answer should stay selected for editing.
+    private func submitSpelling(_ answer: String) -> Bool {
+        if displayed.spellingState == .readyToAdvance || displayed.spellingState == .skipped {
+            advanceSpelling()
+            return false
+        }
+        // Return on the freshly cleared editor acknowledges the feedback; no new attempt occurred.
+        if displayed.spellingState == .correcting, answer.isEmpty,
+           hiddenSpellingReferenceAt != displayed.spellingAttempts.count,
+           displayed.lastSpellingAttempt?.answer == (commands?.draft.wrappedValue ?? session.spellingDraft) {
+            return false
+        }
+        if displayed.spellingState == .correcting, answer == displayed.lastSpellingAttempt?.answer {
+            hiddenSpellingReferenceAt = nil
+            return !answer.isEmpty
+        }
+        if let commands {
+            commands.submitSpelling(answer)
+            return false
+        }
+        var updated = session
+        guard updated.submitSpelling(answer, advanceOnCorrect: appearance.isSimple) else { return false }
+        let shouldSelectAnswer = updated.spellingState == .correcting
+        session = updated
+        return shouldSelectAnswer
+    }
+
+    private func advanceSpelling() {
+        if let commands { commands.advanceSpelling?() }
+        else { session.advanceSpelling() }
+    }
+
+    private func chooseJudgment(_ judgment: MiniReviewJudgment) {
+        if let commands { commands.chooseJudgment(judgment) }
+        else { session.chooseJudgment(judgment) }
+    }
+
+    private func advanceJudgment(markWrong: Bool) {
+        if let commands { commands.advanceJudgment(markWrong) }
+        else { session.advanceJudgment(markWrong: markWrong) }
+    }
+}
+
+struct MiniCardProgress: View {
+    let total: Int
+    let remaining: Int
+    let judging: Bool
+    let groupIndex: Int?
+    let dots: () -> [MiniReviewProgressDot]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.miniStudyAppearance) private var appearance
+
+    var body: some View {
+        let markerWidth: CGFloat = judging ? 9 : 11
+        let markersWidth = CGFloat(total) * markerWidth + CGFloat(total - 1) * 7
+        let groupLabel = groupIndex.map {
+            Text("\($0)")
+                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                .help("第 \($0) 组")
+                .accessibilityLabel("第 \($0) 组")
+        }
+        return HStack(spacing: 8) {
+            groupLabel
+            GeometryReader { area in
+                if markersWidth <= area.size.width {
+                    let dots = dots()
+                    HStack(spacing: 7) {
+                        ForEach(dots.indices, id: \.self) { index in
+                            let state = dots[index].state
+                            progressMarker(state)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("第 \(index + 1) 个词")
+                                .accessibilityValue(progressLabel(state))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let done = total - remaining
+                    HStack(spacing: 8) {
+                        ProgressView(value: Double(done), total: Double(total))
+                            .progressViewStyle(.linear).tint(.secondary)
+                        Text("\(done) / \(total)").font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary).fixedSize()
+                    }
+                    .frame(maxHeight: .infinity)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("本轮进度")
+                    .accessibilityValue("已完成 \(done) 个，共 \(total) 个词")
+                }
+            }
+            .frame(height: 16)
+            // Matching side widths keep the markers centered on the card at every group number.
+            groupLabel?.hidden().accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("本组进度")
+    }
+
+    @ViewBuilder
+    private func progressMarker(_ state: MiniReviewProgressDot.State) -> some View {
+        if !judging {
+            let shape = SpellingProgressShape(triangleAmount: state == .current ? 1 : 0)
+            let passedColor = appearance.isSimple ? Color.primary : .green
+            let strokeColor = switch state {
+            case .passed: passedColor
+            case .current: Color.primary
+            case .repeatNext: appearance.isSimple ? Color.primary.opacity(0.55) : .red
+            case .pending, .capped: Color.primary.opacity(0.55)
+            }
+            shape.fill(passedColor)
+                .opacity(state == .passed ? 1 : 0)
+                .overlay {
+                    shape.stroke(
+                        strokeColor,
+                        style: StrokeStyle(lineWidth: 1.25, lineJoin: .round,
+                                           dash: appearance.isSimple && state == .repeatNext ? [2, 1.5] : [])
+                    )
+                }
+                .frame(width: 11, height: 11)
+                .animation(reduceMotion || appearance.isSimple ? nil : .easeInOut(duration: 0.16), value: state)
+        } else {
+            judgmentDot(state).frame(width: 9, height: 9)
+        }
+    }
+
+    @ViewBuilder
+    private func judgmentDot(_ state: MiniReviewProgressDot.State) -> some View {
+        switch state {
+        case .current:
+            Circle().fill(.primary)
+        case .passed:
+            if appearance.isSimple {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 8, weight: .semibold)).foregroundStyle(.primary)
+            } else {
+                Circle().strokeBorder(.green, lineWidth: 1.5)
+            }
+        case .repeatNext:
+            if appearance.isSimple {
+                Circle().strokeBorder(.secondary, style: StrokeStyle(lineWidth: 1.25, dash: [2, 1.5]))
+            } else {
+                Circle().strokeBorder(.red, lineWidth: 1.5)
+            }
+        case .pending, .capped:
+            Circle().strokeBorder(.secondary, lineWidth: 1.5)
+        }
+    }
+
+    private func progressLabel(_ state: MiniReviewProgressDot.State) -> String {
+        switch state {
+        case .current: "当前词"
+        case .passed: "已通过"
+        case .repeatNext: "下一轮继续"
+        case .pending: "未轮到"
+        case .capped: judging ? "已达到判断次数上限" : "本轮已跳过"
+        }
+    }
+}
+
+struct MiniSpellingCard<Answer: View>: View {
+    let word: MiniWord
+    let viewportHeight: CGFloat
+    let accepted: Bool
+    let skipped: Bool
+    let showingReference: Bool
+    let underlineError: Bool
+    let advanceSpelling: () -> Void
+    @ViewBuilder var answer: () -> Answer
+    @Environment(\.miniStudyAppearance) private var appearance
+
+    var body: some View {
         let fieldHeight: CGFloat = 30
 
         return VStack(spacing: 9) {
@@ -240,18 +345,11 @@ struct MiniReviewView: View {
                     .accessibilityIdentifier("reviewSpellingPrompt")
 
                 VStack(spacing: 2) {
-                    ReviewAnswerField(
-                        text: draft,
-                        selectOnFocus: correcting && showingReference,
-                        onSubmit: submitSpelling,
-                        accepted: accepted,
-                        incorrect: showingReference,
-                        inputLocked: skipped
-                    )
-                    .frame(height: fieldHeight)
+                    answer()
+                        .frame(height: fieldHeight)
                     Divider().overlay {
                         if !appearance.isSimple, showingReference,
-                           displayed.lastSpellingAttempt?.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+                           underlineError {
                             Color.red
                         }
                     }
@@ -285,47 +383,6 @@ struct MiniReviewView: View {
             // Keep the scrollable extent stable even when both a button and a reference appear.
             .frame(height: 46, alignment: .top)
         }
-        .onChange(of: draft.wrappedValue) { _, current in
-            if correcting, current != displayed.lastSpellingAttempt?.answer {
-                hiddenSpellingReferenceAt = displayed.spellingAttempts.count
-            }
-        }
-    }
-
-    /// Returns true when the rejected answer should stay selected for editing.
-    private func submitSpelling(_ answer: String) -> Bool {
-        if displayed.spellingState == .readyToAdvance || displayed.spellingState == .skipped {
-            advanceSpelling()
-            return false
-        }
-        if displayed.spellingState == .correcting, answer == displayed.lastSpellingAttempt?.answer {
-            hiddenSpellingReferenceAt = nil
-            return !answer.isEmpty
-        }
-        if let commands {
-            commands.submitSpelling(answer)
-            return false
-        }
-        var updated = session
-        guard updated.submitSpelling(answer, advanceOnCorrect: appearance.isSimple) else { return false }
-        let shouldSelectAnswer = updated.spellingState == .correcting
-        session = updated
-        return shouldSelectAnswer
-    }
-
-    private func advanceSpelling() {
-        if let commands { commands.advanceSpelling?() }
-        else { session.advanceSpelling() }
-    }
-
-    private func chooseJudgment(_ judgment: MiniReviewJudgment) {
-        if let commands { commands.chooseJudgment(judgment) }
-        else { session.chooseJudgment(judgment) }
-    }
-
-    private func advanceJudgment(markWrong: Bool) {
-        if let commands { commands.advanceJudgment(markWrong) }
-        else { session.advanceJudgment(markWrong: markWrong) }
     }
 }
 
@@ -369,6 +426,7 @@ struct ReviewAnswerField: NSViewRepresentable {
     var incorrect = false
     var inputLocked = false
     var focusRequest = 0
+    var beganComposition: () -> Void = {}
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.miniStudyAppearance) private var appearance
     private var answerColor: NSColor {
@@ -443,8 +501,11 @@ struct ReviewAnswerField: NSViewRepresentable {
 
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField,
-                  let editor = field.currentEditor() as? NSTextView,
-                  !editor.hasMarkedText() else { return }
+                  let editor = field.currentEditor() as? NSTextView else { return }
+            if editor.hasMarkedText() {
+                owner.beganComposition()
+                return
+            }
             if owner.accepted || owner.inputLocked { editor.string = owner.text }
             else { owner.text = editor.string }
         }

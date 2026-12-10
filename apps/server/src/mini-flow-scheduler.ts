@@ -496,13 +496,17 @@ export function observeMiniFlowScheduling(state: MiniSnapshot, at: number) {
     if (!day.flow) continue;
     const timezone = day.timezone ?? 'UTC';
     for (const completed of day.flow.completed) {
-      const id = `completion/${completed.attemptId.toLowerCase()}`;
+      const skipped = 'groupId' in completed;
+      const sourceId = skipped ? completed.groupId : completed.attemptId;
+      const id = skipped
+        ? `completion/${sourceId}/${flowSenseId(completed.word)}`
+        : `completion/${sourceId.toLowerCase()}`;
       if (state.scheduling.flow.events.some((event) => event.id === id)) continue;
       const memoryMisses = day.flow.window.events.filter(
         (item) => sameWord(item.word, completed.word) && !item.remembered,
       ).length;
       const group = day.flow.groups.find((item) =>
-        item.translationAttemptIds.includes(completed.attemptId),
+        skipped ? item.id === sourceId : item.translationAttemptIds.includes(sourceId),
       );
       const spellingMisses =
         (group?.spelling ?? day.learning)?.spellingAttempts.filter(
@@ -518,7 +522,7 @@ export function observeMiniFlowScheduling(state: MiniSnapshot, at: number) {
         id,
         word: completed.word,
         kind: 'completion',
-        sourceId: completed.attemptId,
+        sourceId,
         occurredAt: completed.at,
         recordedAt: at,
         timezone,
@@ -529,6 +533,7 @@ export function observeMiniFlowScheduling(state: MiniSnapshot, at: number) {
         ...(reviewCeilingDays === undefined ? {} : { reviewCeilingDays }),
         reasons: [
           '完成新词学习，下一自然日首次复习；支持练习未伪装为独立成功。',
+          ...(skipped ? ['拼写结束后，用户选择跳过本组翻译。'] : []),
           ...(reviewCeilingDays === undefined
             ? []
             : [

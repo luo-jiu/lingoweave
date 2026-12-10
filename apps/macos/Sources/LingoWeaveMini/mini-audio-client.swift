@@ -153,8 +153,8 @@ struct MiniAudioRequest: Encodable, Sendable {
     }
 }
 
-struct MiniAudioPlaybackRequest: Encodable, Sendable {
-    enum Mode: String, Encodable, Sendable { case automatic, manual }
+struct MiniAudioPlaybackRequest: Codable, Sendable {
+    enum Mode: String, Codable, Sendable { case automatic, manual }
     let requestId: UUID
     let assetId: UUID
     let visitId: UUID
@@ -197,6 +197,11 @@ struct MiniAudioPlaybackStart: Codable, Sendable, Equatable {
     }
 }
 
+struct MiniLocalAudioStart: Codable, Sendable {
+    let playback: MiniAudioPlaybackRequest
+    let occurredAt: Date
+}
+
 protocol MiniAudioServing: Sendable {
     func request(_ input: MiniAudioRequest, retryTransport: Bool) async throws -> MiniAudioResult
     func job(_ id: UUID) async throws -> MiniAudioJob
@@ -204,6 +209,7 @@ protocol MiniAudioServing: Sendable {
     func file(_ id: UUID) async throws -> Data
     func authorize(_ input: MiniAudioPlaybackRequest) async throws -> MiniAudioPlaybackReceipt
     func started(_ input: MiniAudioPlaybackStart) async throws -> MiniAudioPlaybackReceipt
+    func observed(_ input: MiniLocalAudioStart) async throws -> MiniAudioPlaybackReceipt
 }
 
 struct MiniAudioClient: MiniAudioServing {
@@ -233,6 +239,9 @@ struct MiniAudioClient: MiniAudioServing {
     }
     func started(_ input: MiniAudioPlaybackStart) async throws -> MiniAudioPlaybackReceipt {
         try await study.serviceRequest(path: "audio/playback/started", body: JSONEncoder().encode(input))
+    }
+    func observed(_ input: MiniLocalAudioStart) async throws -> MiniAudioPlaybackReceipt {
+        try await study.serviceRequest(path: "audio/playback/observed", body: JSONEncoder().encode(input))
     }
 }
 

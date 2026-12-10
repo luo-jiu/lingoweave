@@ -38,7 +38,7 @@ export interface MiniFlowOptions {
   extraGroupTarget?: number;
 }
 
-export function makeMiniWindow(words: MiniWord[], at: number): MiniWindow {
+export function makeMiniWindow(words: MiniWord[], at: number, nextId?: string): MiniWindow {
   const window: MiniWindow = {
     version: 'interleaved-v2',
     size: 5,
@@ -49,7 +49,7 @@ export function makeMiniWindow(words: MiniWord[], at: number): MiniWindow {
     sequence: 0,
     forceUnseen: false,
   };
-  selectMiniWindowVisit(window, at);
+  selectMiniWindowVisit(window, at, undefined, nextId);
   return window;
 }
 
@@ -276,10 +276,13 @@ function freezeMiniFlowGroup(day: MiniDay, at: number, seed?: string) {
   day.learning = makeMiniFlowSpelling(flow.groupWords, seed);
   for (const word of flow.groupWords) {
     flow.translationWords.push(word);
-    day.directions.push(
-      flow.translationWords.length % 2 === 1 ? 'englishToChinese' : 'chineseToEnglish',
-    );
+    const direction =
+      flow.translationWords.length % 2 === 1 ? 'englishToChinese' : 'chineseToEnglish';
+    day.directions.push(direction);
+    const draft = flow.writingDrafts?.find((item) => same(item.sentence.word, word));
+    if (draft) (day.writingPrompts ??= []).push({ ...draft, direction });
   }
+  delete flow.writingDrafts;
   day.learningStartedAt ??= at;
 }
 
@@ -288,6 +291,39 @@ export function miniPreparationWords(day: MiniDay): MiniWord[] {
 }
 export function miniWritingWords(day: MiniDay): MiniWord[] {
   return day.flow ? day.flow.translationWords : [...day.reviewWords, ...day.learningWords];
+}
+/** Preparing a bilingual sentence never admits a word or creates a translation task. */
+export function miniWritingPreparation(day: MiniDay) {
+  const flow = day.flow;
+  if (!flow)
+    return {
+      words: miniWritingWords(day),
+      directions: day.directions,
+      prompts: day.writingPrompts ?? [],
+    };
+  if (day.learning) {
+    const keys = new Set(flow.groupWords.map(key));
+    return {
+      words: flow.groupWords,
+      directions: day.directions.slice(flow.translationWords.length - flow.groupWords.length),
+      prompts: (day.writingPrompts ?? []).filter((item) => keys.has(key(item.sentence.word))),
+    };
+  }
+  // Four of the five window members may still be learning when the group fills.
+  // Include only candidates that can actually pass before the last slot closes.
+  const remainingAdmissions = Math.max(0, flow.groupTarget - flow.groupWords.length - 1);
+  const eligible = new Set(
+    [
+      ...flow.groupWords,
+      ...flow.window.members.map((member) => member.word),
+      ...flow.candidates.slice(flow.candidateIndex, flow.candidateIndex + remainingAdmissions),
+    ].map(key),
+  );
+  const words = flow.candidates.filter((word) => eligible.has(key(word)));
+  const directions: MiniDay['directions'] = words.map((_, i) =>
+    (flow.translationWords.length + i) % 2 === 0 ? 'englishToChinese' : 'chineseToEnglish',
+  );
+  return { words, directions, prompts: flow.writingDrafts ?? [] };
 }
 export function currentMiniWindow(day: MiniDay): MiniWindow | undefined {
   if (day.phase === 'review') return day.review?.relearning;
@@ -424,7 +460,40 @@ export function applyMiniWindowAction(
   } else selectMiniWindowVisit(window, at, undefined, requestId);
 }
 
-export function finishMiniFlowGroup(day: MiniDay, at: number) {
+export function skipMiniFlowTranslation(day: MiniDay, groupId: string, at: number) {
+  const flow = day.flow;
+  requireFlow(
+    flow &&
+      (day.phase === 'learning' || day.phase === 'translation') &&
+      day.writingRequired !== false &&
+      day.learning?.phase === 'finished' &&
+      flow.groupId === groupId &&
+      flow.groupWords.length > 0,
+    '只可在当前组拼写完成后跳过整组翻译。',
+  );
+  const translationStart = day.translationIndex;
+  requireFlow(
+    day.translation.length === translationStart &&
+      flow.translationWords.length === translationStart + flow.groupWords.length &&
+      flow.groupWords.every((word, index) =>
+        same(word, flow.translationWords[translationStart + index]),
+      ),
+    '当前组已有翻译进度，不能跳过整组。',
+  );
+  const skipped = new Set(flow.groupWords.map(key));
+  day.translationDraft = '';
+  flow.translationWords.length = translationStart;
+  day.directions.length = translationStart;
+  if (day.writingPrompts)
+    day.writingPrompts = day.writingPrompts.filter(
+      (prompt) => !skipped.has(key(prompt.sentence.word)),
+    );
+  const date = dateAt(at, day.timezone ?? 'UTC');
+  for (const word of flow.groupWords) flow.completed.push({ word, groupId, at, date });
+  finishMiniFlowGroup(day, at, true);
+}
+
+export function finishMiniFlowGroup(day: MiniDay, at: number, translationSkipped = false) {
   const flow = day.flow;
   requireFlow(flow && day.learning?.phase === 'finished');
   flow.groups.push({
@@ -434,9 +503,12 @@ export function finishMiniFlowGroup(day: MiniDay, at: number) {
     startedAt: flow.groupStartedAt,
     finishedAt: at,
     spelling: structuredClone(day.learning),
-    translationAttemptIds: day.translation
-      .filter((item) => flow.groupWords.some((word) => same(word, item.task.sentence.word)))
-      .map((item) => item.id.toLowerCase()),
+    translationAttemptIds: translationSkipped
+      ? []
+      : day.translation
+          .filter((item) => flow.groupWords.some((word) => same(word, item.task.sentence.word)))
+          .map((item) => item.id.toLowerCase()),
+    ...(translationSkipped && { translationSkipped: true as const }),
   });
   flow.groupId = randomUUID();
   flow.groupIndex += 1;
@@ -580,48 +652,63 @@ export function validateMiniFlowDay(
       day.learningWords.every((word, index) => same(word, flow.candidates[index])),
     '入窗目标与候选游标不一致。',
   );
-  requireFlow(
-    new Set(flow.completed.map((item) => key(item.word))).size === flow.completed.length &&
-      new Set(flow.completed.map((item) => item.attemptId)).size === flow.completed.length,
-    '完成事实重复。',
+  const groups = new Map(flow.groups.map((group) => [group.id, group]));
+  requireFlow(groups.size === flow.groups.length && !groups.has(flow.groupId), '学习组身份重复。');
+  const completions = new Map(flow.completed.map((item) => [key(item.word), item]));
+  requireFlow(completions.size === flow.completed.length, '完成事实重复。');
+  const confirmedAttempts = day.translation.filter((attempt) => attempt.confirmedAt !== undefined);
+  const confirmed = new Map(
+    confirmedAttempts.map((attempt) => [attempt.id.toLowerCase(), attempt]),
   );
+  requireFlow(confirmed.size === confirmedAttempts.length, '翻译确认重复。');
   for (const completion of flow.completed) {
-    const attempt = day.translation.find((item) => item.id.toLowerCase() === completion.attemptId);
     requireFlow(
-      attempt &&
-        same(attempt.task.sentence.word, completion.word) &&
-        attempt.confirmedAt === completion.at &&
-        dateAt(completion.at, day.timezone ?? 'UTC') === completion.date,
-      '完成事件缺少对应翻译确认。',
+      dateAt(completion.at, day.timezone ?? 'UTC') === completion.date,
+      '完成事件日期无效。',
     );
+    if ('attemptId' in completion) {
+      const attempt = confirmed.get(completion.attemptId);
+      requireFlow(
+        attempt &&
+          same(attempt.task.sentence.word, completion.word) &&
+          attempt.confirmedAt === completion.at,
+        '完成事件缺少对应翻译确认。',
+      );
+      confirmed.delete(completion.attemptId);
+    } else {
+      const group = groups.get(completion.groupId);
+      requireFlow(
+        group?.translationSkipped &&
+          group.finishedAt === completion.at &&
+          group.words.some((word) => same(word, completion.word)),
+        '完成事件缺少对应的整组翻译跳过。',
+      );
+    }
   }
-  requireFlow(
-    flow.completed.length ===
-      day.translation.filter((attempt) => attempt.confirmedAt !== undefined).length,
-    '翻译确认与完成数不一致。',
-  );
+  requireFlow(confirmed.size === 0, '翻译确认与完成数不一致。');
   for (const group of flow.groups) {
-    requireFlow(
-      group.spelling.phase === 'finished' &&
-        group.words.every((word) => flow.completed.some((item) => same(item.word, word))),
-      '历史组未完成。',
-    );
+    requireFlow(group.spelling.phase === 'finished' && group.words.length > 0, '历史组未完成。');
     requireFlow(
       JSON.stringify(group.words) === JSON.stringify(group.spelling.words),
       '历史拼写目标不一致。',
     );
     validSession(group.spelling);
+    const attempts = new Set(group.translationAttemptIds);
     requireFlow(
-      group.translationAttemptIds.length === group.words.length &&
-        group.translationAttemptIds.every((id) =>
-          day.translation.some(
-            (attempt) =>
-              attempt.id.toLowerCase() === id &&
-              group.words.some((word) => same(word, attempt.task.sentence.word)),
-          ),
-        ),
+      attempts.size === group.translationAttemptIds.length &&
+        (group.translationSkipped ? attempts.size === 0 : attempts.size === group.words.length),
       '历史组翻译引用无效。',
     );
+    for (const word of group.words) {
+      const completion = completions.get(key(word));
+      requireFlow(
+        completion &&
+          (group.translationSkipped
+            ? 'groupId' in completion && completion.groupId === group.id
+            : 'attemptId' in completion && attempts.has(completion.attemptId)),
+        '历史组完成事实无效。',
+      );
+    }
   }
   if (day.learning) {
     requireFlow(
@@ -631,7 +718,7 @@ export function validateMiniFlowDay(
     validSession(day.learning);
   }
   const frozenWords = [
-    ...flow.groups.flatMap((group) => group.words),
+    ...flow.groups.flatMap((group) => (group.translationSkipped ? [] : group.words)),
     ...(day.learning ? flow.groupWords : []),
   ];
   requireFlow(

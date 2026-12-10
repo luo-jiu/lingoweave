@@ -308,6 +308,11 @@ export const miniMemoryRoundsSchema = z
   })
   .strict();
 export type MiniMemoryRounds = z.infer<typeof miniMemoryRoundsSchema>;
+const flowCompletion = z.object({
+  word: miniWordSchema,
+  at: timestamp,
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
 export const miniFlowSchema = z
   .object({
     version: z.literal('sliding-window-v2'),
@@ -325,6 +330,7 @@ export const miniFlowSchema = z
     groupStartedAt: timestamp,
     groupTarget: z.number().int().min(0).max(50),
     groupWords: z.array(miniWordSchema).max(50),
+    writingDrafts: z.array(miniWritingPromptSchema).max(55).optional(),
     translationWords: z.array(miniWordSchema),
     groups: z.array(
       z
@@ -336,18 +342,15 @@ export const miniFlowSchema = z
           finishedAt: timestamp,
           spelling: miniReviewSessionSchema,
           translationAttemptIds: z.array(teachingId),
+          translationSkipped: z.literal(true).optional(),
         })
         .strict(),
     ),
     completed: z.array(
-      z
-        .object({
-          word: miniWordSchema,
-          attemptId: teachingId,
-          at: timestamp,
-          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        })
-        .strict(),
+      z.union([
+        flowCompletion.extend({ attemptId: teachingId }).strict(),
+        flowCompletion.extend({ groupId: teachingId }).strict(),
+      ]),
     ),
     goalReached: z.boolean(),
   })
@@ -435,6 +438,7 @@ export const miniLongTermPlanSchema = z
     ...planLimits,
     dailyNewGoal: z.number().int().min(0).max(200).optional(),
     groupSize: z.number().int().min(1).max(50).optional(),
+    skipTranslation: z.boolean().optional(),
   })
   .strict();
 export type MiniLongTermPlan = z.infer<typeof miniLongTermPlanSchema>;
@@ -1279,6 +1283,14 @@ export const miniActionSchema = z
       })
       .strict(),
     contextual.extend({ type: z.literal('complete_learning') }).strict(),
+    z
+      .object({
+        type: z.literal('skip_group_translation'),
+        target: z.literal('daily'),
+        dayId: z.string(),
+        groupId: teachingId,
+      })
+      .strict(),
     contextual
       .extend({
         type: z.literal('add_sentences'),

@@ -2,7 +2,6 @@ import { lstat, rm } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const bundles = new Set(['com.lingoweave.mini', 'com.lingoweave.mini.dev']);
 const dbSuffixes = ['', '-wal', '-shm', '-journal'];
 
 async function info(path) {
@@ -17,7 +16,7 @@ async function info(path) {
 // No caller-supplied relative paths, globbing, recursive scans of Library, or linked ancestors.
 export async function validateResetPaths(library, bundle) {
   if (
-    !bundles.has(bundle) ||
+    bundle !== 'com.lingoweave.desktop' ||
     !isAbsolute(library) ||
     resolve(library) !== library ||
     basename(library) !== 'Library'
@@ -106,9 +105,13 @@ export async function resetStudyData({ library, bundle, assertStopped, resetPref
     ...['mini', 'mini-ai', 'mini-audio', 'lingoweave'].flatMap((name) =>
       [...dbSuffixes, '.lock'].map((suffix) => join(data, name + '.sqlite' + suffix)),
     ),
-    ...['audio', 'agent-workspace', 'mini-agent-workspace', 'mini-assessment-workspace'].map(
-      (name) => join(data, name),
-    ),
+    ...[
+      'audio',
+      'retired-files',
+      'agent-workspace',
+      'mini-agent-workspace',
+      'mini-assessment-workspace',
+    ].map((name) => join(data, name)),
     ...['DailyStudy', 'Review', 'StudyChat.json', 'migration-backup', 'service-client'].map(
       (name) => join(profile, name),
     ),

@@ -76,6 +76,7 @@ import {
   unixDate,
   validateMiniFacts,
   sameWord,
+  miniWritingPreparation,
 } from './mini-study.js';
 import {
   applyFlowAssessment,
@@ -106,6 +107,13 @@ import {
   observeMiniLearningCommand,
   validateMiniScheduling,
 } from './mini-scheduler.js';
+
+interface MiniCommandAuthorization {
+  sourceMessageId?: string;
+  localAudio?: true;
+  writingGroupId?: string;
+  writingCandidates?: Pick<ReturnType<typeof miniWritingPreparation>, 'words' | 'directions'>;
+}
 
 function lockDatabase(filename: string) {
   if (filename === ':memory:') return () => {};
@@ -1024,7 +1032,7 @@ export class MiniStore {
   command(raw: MiniCommand): MiniSnapshot {
     return this.executeCommand(raw, 'user');
   }
-  aiCommand(raw: MiniCommand, authorization: { sourceMessageId?: string } = {}): MiniSnapshot {
+  aiCommand(raw: MiniCommand, authorization: MiniCommandAuthorization = {}): MiniSnapshot {
     const command = miniCommandSchema.parse(withoutMiniPlanMinutes(raw));
     if (
       ![
@@ -1061,7 +1069,7 @@ export class MiniStore {
   private executeCommand(
     raw: MiniCommand,
     actor: 'user' | 'ai',
-    authorization: { sourceMessageId?: string } = {},
+    authorization: MiniCommandAuthorization = {},
   ): MiniSnapshot {
     const input = miniCommandSchema.parse(withoutMiniPlanMinutes(raw));
     const hash = fingerprint({
@@ -1094,8 +1102,38 @@ export class MiniStore {
         input.action.type === 'hide_card' &&
         input.occurredAt !== undefined &&
         input.expectedRevision < state.revision;
-      if (state.revision !== input.expectedRevision && !delayedHide)
+      // A group-bound writing batch only appends missing materials. Validate it
+      // against the current targets even when a learner event advanced the revision.
+      const materialAction = input.action;
+      const writingDay =
+        actor === 'ai' && materialAction.type === 'publish_writing' && authorization.writingGroupId
+          ? state.ledger.days.find(
+              (day) =>
+                day.id === materialAction.dayId &&
+                day.flow?.groupId === authorization.writingGroupId,
+            )
+          : undefined;
+      if (materialAction.type === 'publish_writing' && authorization.writingGroupId && !writingDay)
+        throw new LearningError('MINI_PLAN_CONFLICT', '这组学习已经结束。');
+      const concurrentWriting = writingDay && input.expectedRevision < state.revision;
+      if (state.revision !== input.expectedRevision && !delayedHide && !concurrentWriting)
         throw new LearningError('MINI_REVISION_CONFLICT', '学习进度已更新，请刷新后重试。');
+      const assigned = authorization.writingCandidates;
+      if (writingDay && assigned && materialAction.type === 'publish_writing') {
+        const current = miniWritingPreparation(writingDay);
+        // The model read a candidate pool during memorization. A bilingual pair can
+        // serve either direction when the user's actual spelling group is known.
+        materialAction.prompts = materialAction.prompts.flatMap((prompt) => {
+          const word = prompt.sentence.word;
+          const original = assigned.words.findIndex((candidate) => sameWord(word, candidate));
+          if (original < 0 || assigned.directions[original] !== prompt.direction)
+            throw new LearningError('MINI_PLAN_CONFLICT', '翻译例句不属于读取的本组任务。');
+          const index = current.words.findIndex((target) => sameWord(word, target));
+          if (index < 0 || current.prompts.some((saved) => sameWord(word, saved.sentence.word)))
+            return [];
+          return [{ ...prompt, direction: current.directions[index]! }];
+        });
+      }
       const before = JSON.stringify(state);
       // This snapshot passed full validation when opened. Trusted mutators only
       // append schedule events; unchanged words do not need another FSRS replay.
@@ -1107,8 +1145,13 @@ export class MiniStore {
           '学习事件时间超出本机当前时间，请检查系统时钟。',
           400,
         );
+      const observedAudio =
+        authorization.localAudio &&
+        input.action.type === 'record_exposure' &&
+        input.action.source === 'audio';
       const occurredAt =
-        input.action.type === 'begin' || actor === 'ai' || input.action.type === 'record_exposure'
+        !observedAudio &&
+        (input.action.type === 'begin' || actor === 'ai' || input.action.type === 'record_exposure')
           ? receivedAt
           : (input.occurredAt ?? receivedAt);
       const action = input.action;

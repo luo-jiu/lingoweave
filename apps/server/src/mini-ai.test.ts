@@ -10,6 +10,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { z } from 'zod';
 import {
   miniAiStartSchema,
+  miniWordSchema,
+  miniWritingPromptSchema,
   miniCommandSchema,
   type MiniAction,
   type MiniAiStart,
@@ -1665,4 +1667,225 @@ test('v2 preparation covers reserves and later groups receive only their missing
     4,
     'two preparation attempts and one writing request per group',
   );
+});
+
+const prefetchContext = z.object({
+  revision: z.number(),
+  day: z.object({
+    writingWords: z.array(miniWordSchema),
+    directions: z.array(miniWritingPromptSchema.shape.direction),
+    writingPrompts: z.array(miniWritingPromptSchema),
+  }),
+});
+
+function beginWritingPrefetch(data: Fixture, deck = [apple, book]) {
+  data.act({ type: 'begin', target: 'daily', timezone, deck, flowVersion: 'sliding-window-v2' });
+  const day = data.day();
+  assert.ok(day.flow);
+  assert.equal(day.phase, 'learning');
+  assert.equal(day.learning, undefined);
+  return startInput({
+    kind: 'writing',
+    dayId: day.id,
+    groupId: day.flow.groupId,
+    message: undefined,
+  });
+}
+
+test('prefetch writes independently while advancing cards and retries only missing bilingual prompts', async (t) => {
+  const data = fixture(t);
+  const input = beginWritingPrefetch(data);
+  const dayId = data.day().id;
+  data.act({
+    type: 'add_sentences',
+    target: 'daily',
+    dayId,
+    sentences: [apple, book].map(example),
+  });
+  data.runtime.behavior = async (options) => {
+    const { day, revision } = prefetchContext.parse(data.tool(options, 'context'));
+    const i = day.writingPrompts.length;
+    assert.equal(i, data.runtime.calls.length - 1);
+    const word = day.writingWords[i],
+      direction = day.directions[i];
+    assert.ok(word && direction);
+    if (i === 0) {
+      const visit = currentMiniWindow(data.day())?.visit;
+      assert.ok(visit);
+      data.act({
+        type: 'window_advance',
+        target: 'daily',
+        dayId,
+        session: 'learning',
+        word: visit.word,
+        visitId: visit.id,
+        remembered: true,
+      });
+    }
+    data.tool(options, 'commit', {
+      requestId: randomUUID(),
+      expectedRevision: revision,
+      action: {
+        target: 'daily',
+        dayId,
+        type: 'publish_writing',
+        prompts: [
+          {
+            id: randomUUID(),
+            direction,
+            focusIds: [],
+            sentence: {
+              word,
+              english: `I need my ${word.spelling} today.`,
+              chinese: `我今天需要我的${word.meaning}。`,
+            },
+          },
+        ],
+      },
+    });
+    if (i === 0) throw new Error('model connection lost after one saved prompt');
+  };
+  const job = data.service.start(input);
+  assert.equal(data.service.start({ ...input, requestId: randomUUID() }).id, job.id);
+  const result = await settled(data, job.id);
+  assert.equal(result.status, 'completed', result.error ?? '');
+  assert.equal(result.writingRetryUsed, true);
+  assert.equal(data.runtime.calls.length, 2);
+  assert.deepEqual(
+    data.day().flow?.writingDrafts?.map((item) => item.sentence.word.spelling),
+    ['apple', 'book'],
+  );
+  assert.deepEqual(data.day().flow?.translationWords, []);
+  assert.deepEqual(data.day().translation, []);
+});
+
+test('one shared automatic retry survives a restart and repeated writing starts', async (t) => {
+  const data = fixture(t);
+  const input = beginWritingPrefetch(data);
+  const dir = await mkdtemp(join(tmpdir(), 'lingoweave-prefetch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'jobs.sqlite');
+  let db = new MiniAiStore(path, now);
+  db.importLegacy({ requestId: randomUUID(), conversations: [] });
+  const job = db.start(input).job;
+  db.update(job.id, (row) => {
+    row.status = 'running';
+  });
+  db.close();
+
+  db = new MiniAiStore(path, now);
+  const runtime = new FakeRuntime();
+  runtime.behavior = async () => {
+    throw new Error('second connection failed');
+  };
+  let service = new MiniAiService(data.study, db, runtime);
+  service.setBaseUrl('http://127.0.0.1:12345');
+  for (let spin = 0; spin < 25 && db.job(job.id).status !== 'failed'; spin++) await setImmediate();
+  assert.equal(db.job(job.id).status, 'failed');
+  assert.equal(db.job(job.id).writingRetryUsed, true);
+  assert.equal(runtime.calls.length, 1);
+  await service.close();
+
+  db = new MiniAiStore(path, now);
+  service = new MiniAiService(data.study, db, runtime);
+  t.after(() => service.close());
+  service.setBaseUrl('http://127.0.0.1:12345');
+  for (let repeat = 0; repeat < 2; repeat++)
+    assert.equal(service.start({ ...input, requestId: randomUUID() }).id, job.id);
+  await setImmediate();
+  assert.equal(runtime.calls.length, 1);
+});
+
+test('skipping translation blocks a new prefetch and stops an in-flight turn without retry', async (t) => {
+  const data = fixture(t);
+  const input = beginWritingPrefetch(data);
+  data.runtime.behavior = async (options) => {
+    if (data.runtime.calls.length === 1) throw new Error('connection failed');
+    await new Promise<void>((resolve) =>
+      options.signal.addEventListener('abort', () => resolve(), { once: true }),
+    );
+  };
+  const job = data.service.start(input);
+  while (data.runtime.calls.length < 2 && data.ai.job(job.id).status !== 'failed')
+    await setImmediate();
+  assert.equal(data.runtime.calls.length, 2);
+  data.act({
+    type: 'set_long_term_plan',
+    target: 'daily',
+    plan: { ...data.study.snapshot().planning.longTerm, skipTranslation: true },
+  });
+  data.service.cancelObsoleteWriting();
+  assert.equal((await settled(data, job.id)).status, 'cancelled');
+  assert.equal(data.runtime.calls[1]?.signal.aborted, true);
+  assert.equal(data.ai.job(job.id).stoppedByTranslationSetting, true);
+  assert.throws(
+    () => data.service.start({ ...input, requestId: randomUUID() }),
+    hasCode('AI_TARGET_EXPIRED'),
+  );
+  assert.equal(data.runtime.calls.length, 2);
+  assert.deepEqual(data.day().flow?.writingDrafts ?? [], []);
+
+  data.act({
+    type: 'set_long_term_plan',
+    target: 'daily',
+    plan: { ...data.study.snapshot().planning.longTerm, skipTranslation: false },
+  });
+  data.runtime.behavior = async () => {
+    throw new Error('connection lost after re-enabling');
+  };
+  assert.equal(data.service.start({ ...input, requestId: randomUUID() }).id, job.id);
+  assert.equal((await settled(data, job.id)).status, 'failed');
+  assert.equal(
+    data.runtime.calls.length,
+    3,
+    're-enabling resumes the job without resetting its used retry',
+  );
+});
+
+test('a larger group publishes multiple ten-or-smaller writing batches in one model turn', async (t) => {
+  const data = fixture(t);
+  const deck = 'apple book table chair street hat coat tree garden train city shop'
+    .split(' ')
+    .map((spelling) => ({
+      spelling,
+      meaning: spelling,
+      phonetic: '',
+    }));
+  data.act({
+    type: 'set_long_term_plan',
+    target: 'daily',
+    plan: {
+      ...data.study.snapshot().planning.longTerm,
+      dailyNewGoal: 20,
+      groupSize: 20,
+    },
+  });
+  const input = beginWritingPrefetch(data, deck);
+  data.runtime.behavior = async (options) => {
+    for (const start of [0, 10]) {
+      const { revision, day } = prefetchContext.parse(data.tool(options, 'context'));
+      assert.equal(day.writingWords.length, 12);
+      assert.equal(day.writingPrompts.length, start);
+      data.tool(options, 'commit', {
+        requestId: randomUUID(),
+        expectedRevision: revision,
+        action: {
+          type: 'publish_writing',
+          target: 'daily',
+          dayId: input.dayId,
+          prompts: day.writingWords.slice(start, start + 10).map((word, index) => ({
+            id: randomUUID(),
+            direction: day.directions[start + index],
+            focusIds: [],
+            sentence: example(word),
+          })),
+        },
+      });
+    }
+  };
+  const job = data.service.start(input);
+  const result = await settled(data, job.id);
+  assert.equal(result.status, 'completed', result.error ?? '');
+  assert.equal(data.day().flow?.writingDrafts?.length, 12);
+  assert.equal(data.runtime.calls.length, 1);
 });

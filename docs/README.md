@@ -19,6 +19,7 @@
 | [首个 Demo 实施计划](demo-plan.md)                                   | 当前唯一实施计划、开发阶段与验收范围                 |
 | [mini 学习、AI 与语音方案](mini-ai-learning-plan.md)                 | 个人小窗优先、已实现计划/AI/语音与后续数据方针       |
 | [学习工作区交互原型](study-workspace-prototype.md)                   | 本次界面、复习循环、演示边界与下一步接入             |
+| [语织学习小窗](desktop.md)                                           | 桌面安装与构建、复习、新词与拼写、音频、数据与恢复   |
 | [macOS 悬浮词卡](macos-mini.md)                                      | 小窗构建、学习/AI/音频/词库、练习与 FSRS、迁移和验收 |
 | [记忆曲线](mini/memory.md)                                           | 词汇分布、分页词表、单词轨迹和只读接口               |
 | [数据总览](mini/data-overview.md)                                    | 学习和音频统计、存储占用、数据位置与迁移设计         |

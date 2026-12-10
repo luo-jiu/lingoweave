@@ -26,6 +26,7 @@ import {
   currentTranslation,
   miniPreparationWords,
   miniWritingWords,
+  miniWritingPreparation,
   swiftTime,
 } from './mini-study.js';
 
@@ -118,6 +119,7 @@ async function fixture(t: TestContext, goal: number, size: number) {
     assert.ok(day().learning);
   };
   const finishSpelling = (session: 'review' | 'learning' = 'learning') => {
+    const groupCount = day().flow?.groups.length ?? 0;
     for (
       let i = 0;
       i < 200 && (session === 'review' ? day().review : day().learning)?.phase === 'spelling';
@@ -135,7 +137,12 @@ async function fixture(t: TestContext, goal: number, size: number) {
       });
       act({ ...context(), session, type: 'advance_spelling', word });
     }
-    assert.equal((session === 'review' ? day().review : day().learning)?.phase, 'finished');
+    const current = day();
+    const spelled =
+      session === 'review'
+        ? current.review
+        : (current.learning ?? current.flow?.groups[groupCount]?.spelling);
+    assert.equal(spelled?.phase, 'finished');
   };
   const judgeClear = (word: MiniWord) => {
     const ctx = { ...context(), session: 'review' as const, word };
@@ -237,6 +244,82 @@ async function fixture(t: TestContext, goal: number, size: number) {
     },
   };
 }
+
+test('writing prepared during memory survives restart and binds only to the words that enter group spelling', async (t) => {
+  const f = await fixture(t, 3, 3);
+  f.begin();
+  f.prepare();
+  const pool = miniWritingPreparation(f.day());
+  assert.equal(pool.words.length, 7);
+  assert.deepEqual(miniWritingWords(f.day()), []);
+  const prompts = pool.words.map((word, index) => ({
+    id: randomUUID(),
+    sentence: {
+      word,
+      english: `We discussed ${word.spelling} today.`,
+      chinese: '今天讨论了这个词。',
+    },
+    direction: pool.directions[index]!,
+    focusIds: [],
+  }));
+  const publish = { ...f.context(), type: 'publish_writing' as const, prompts };
+  const plan = f.store.snapshot().planning.longTerm;
+  f.act({ type: 'set_long_term_plan', target: 'daily', plan: { ...plan, skipTranslation: true } });
+  assert.throws(() => f.act(publish));
+  f.act({ type: 'set_long_term_plan', target: 'daily', plan: { ...plan, skipTranslation: false } });
+  // AI reads all seven candidate words, but its second batch will arrive during spelling.
+  const candidateRequest = miniCommandSchema.parse({
+    requestId: randomUUID(),
+    expectedRevision: f.store.snapshot().revision,
+    action: publish,
+  });
+  const auth = { writingGroupId: f.day().flow!.groupId, writingCandidates: pool };
+  f.act({ ...publish, prompts: prompts.slice(0, 4) });
+  f.reopen();
+  assert.equal(f.day().flow?.writingDrafts?.length, 4);
+  assert.deepEqual(f.day().writingPrompts, []);
+  assert.deepEqual(f.day().translation, []);
+  f.memory(true); // First word stays in the window; the next word passes it.
+  for (let i = 0; i < 3; i++) {
+    const visit = f.visit();
+    f.act({
+      ...f.context(),
+      type: 'window_familiar',
+      session: 'learning',
+      word: visit.word,
+      visitId: visit.id,
+    });
+  }
+  const actual = miniWritingWords(f.day());
+  assert.deepEqual(actual, [words[1], words[5], words[6]]);
+  assert.notEqual(f.day().directions[0], prompts[1]?.direction);
+  const badBatch = miniCommandSchema.parse({
+    ...candidateRequest,
+    requestId: randomUUID(),
+    action: {
+      ...publish,
+      prompts: [{ ...prompts[0], sentence: { ...prompts[0]!.sentence, word: words[17] } }],
+    },
+  });
+  assert.throws(() => f.store.aiCommand(badBatch, auth));
+  assert.equal(f.day().writingPrompts?.length, 1);
+  const saved = f.store.aiCommand(candidateRequest, auth);
+  assert.equal(f.store.aiCommand(candidateRequest, auth).revision, saved.revision);
+  const worksheet = f.day().writingPrompts ?? [];
+  assert.equal(f.day().flow?.writingDrafts, undefined);
+  assert.deepEqual(
+    worksheet.map((item) => item.id),
+    actual.map((word) => prompts.find((item) => item.sentence.word.spelling === word.spelling)?.id),
+  );
+  assert.deepEqual(
+    worksheet.map((item) => item.direction),
+    f.day().directions,
+  );
+  assert.deepEqual(f.day().translation, []);
+  f.finishSpelling();
+  f.act({ ...f.context(), type: 'complete_learning' });
+  assert.equal(currentTranslation(f.day())?.sentence.english, worksheet[0]?.sentence.english);
+});
 
 test('self-reported familiarity releases a window slot once and still requires spelling and confirmed translation', async (t) => {
   const f = await fixture(t, 2, 2);
@@ -1752,6 +1835,119 @@ test('v2 an unsettled review stays due across midnight without inventing a compl
   );
 });
 
+test('the last v2 review judgment assigns a reproducible next prompt from its durable command identity', async (t) => {
+  for (const judgment of ['clear', 'forgotten'] as const) {
+    await t.test(judgment, async (t) => {
+      const deck = words.slice(0, 3);
+      const f = await fixture(t, 3, 3);
+      f.begin({ deck });
+      f.prepare();
+      f.group();
+      f.setDate('2026-11-18T02:00:00Z');
+      f.begin({ deck });
+      const requestId = '00000001-1234-4234-8234-123456789abc';
+      let lastCommand: z.infer<typeof miniCommandSchema> | undefined;
+      for (let i = 0; i < 10; i++) {
+        const session = f.day().review;
+        assert.ok(session && session.phase === 'judgment');
+        const word = session.queue[0];
+        assert.ok(word);
+        const context = { ...f.context(), session: 'review' as const, word };
+        f.act({ ...context, type: 'choose_judgment', judgment });
+        const selected = f.day().review;
+        assert.ok(selected);
+        const encounters = selected.judgmentEvents.filter(
+          (event) => event.word.spelling === word.spelling,
+        ).length;
+        if (selected.queue.length === 1 && (judgment === 'clear' || encounters === 3)) {
+          lastCommand = miniCommandSchema.parse({
+            requestId,
+            expectedRevision: f.store.snapshot().revision,
+            action: { ...context, type: 'advance_judgment' },
+          });
+          f.store.command(lastCommand);
+          break;
+        }
+        f.act({ ...context, type: 'advance_judgment' });
+      }
+      assert.ok(lastCommand);
+      const session = f.day().review;
+      assert.ok(session);
+      if (judgment === 'clear') {
+        assert.equal(session.phase, 'spelling');
+        assert.deepEqual(session.queue, [deck[2], deck[0], deck[1]]);
+        assert.deepEqual(session.spellingRounds, [{ round: 1, order: [2, 0, 1] }]);
+      } else {
+        assert.equal(session.phase, 'judgment');
+        assert.deepEqual(session.queue, []);
+        assert.deepEqual(session.relearningWords, deck);
+        assert.equal(session.relearning?.visit?.id, requestId);
+        assert.deepEqual(session.relearning?.visit?.word, deck[0]);
+        assert.equal(session.relearning?.visit?.stage, 0);
+      }
+      const saved = f.store.snapshot();
+      assert.deepEqual(
+        f.store.command(lastCommand),
+        saved,
+        'A retried click keeps its first assigned prompt',
+      );
+      f.reopen();
+      assert.deepEqual(
+        f.store.snapshot(),
+        saved,
+        'Historical replay uses the saved round and visit identities',
+      );
+    });
+  }
+});
+
+test('a v2 spelling retry round uses the durable identity of either explicit or automatic advancement', async (t) => {
+  for (const automatic of [false, true]) {
+    await t.test(automatic ? 'correct answer advances' : 'explicit next', async (t) => {
+      const f = await fixture(t, 3, 3);
+      f.begin({ deck: words.slice(0, 3) });
+      f.prepare();
+      f.finishMemory();
+      const initialOrder = f.day().learning?.queue;
+      assert.ok(initialOrder && initialOrder.length === 3);
+      const requestId = '00000001-1234-4234-8234-123456789abc';
+      let lastCommand: z.infer<typeof miniCommandSchema> | undefined;
+      for (const [index, word] of initialOrder.entries()) {
+        const context = { ...f.context(), session: 'learning' as const, word };
+        f.act({ ...context, type: 'submit_spelling', answer: 'wrong-first-answer' });
+        if (!automatic) f.act({ ...context, type: 'submit_spelling', answer: word.spelling });
+        const action: Action = automatic
+          ? {
+              ...context,
+              type: 'submit_spelling',
+              answer: word.spelling,
+              advanceAfterCorrect: true,
+            }
+          : { ...context, type: 'advance_spelling' };
+        if (index === initialOrder.length - 1) {
+          lastCommand = miniCommandSchema.parse({
+            requestId,
+            expectedRevision: f.store.snapshot().revision,
+            action,
+          });
+          f.store.command(lastCommand);
+        } else f.act(action);
+      }
+      const session = f.day().learning;
+      assert.ok(session && lastCommand);
+      assert.equal(session.phase, 'spelling');
+      assert.equal(session.spellingState, 'awaitingFirst');
+      assert.equal(session.spellingAttempts.length, 6);
+      assert.deepEqual(session.queue, [initialOrder[2], initialOrder[0], initialOrder[1]]);
+      assert.deepEqual(session.spellingRounds?.at(-1), { round: 2, order: [2, 0, 1] });
+      const saved = f.store.snapshot();
+      assert.deepEqual(f.store.command(lastCommand), saved);
+      f.reopen();
+      assert.deepEqual(f.store.snapshot(), saved);
+    });
+  }
+});
+
 test('v2 cannot bypass the final review confirmation after spelling has finished', async (t) => {
   const f = await fixture(t, 1, 1);
   f.begin();
@@ -1991,4 +2187,237 @@ test('finishing another translation inside the recall interval is an intervening
   assert.ok(source);
   const eligibility = z.object({ meaning: z.boolean() }).parse(source.learningEvidence.eligibility);
   assert.equal(eligibility.meaning, true);
+});
+
+test('skipping one group after spelling preserves other translations and schedules each skipped word', async (t) => {
+  const f = await fixture(t, 6, 2);
+  f.begin();
+  f.prepare();
+  f.group();
+  const first = f.day();
+  const originalAssessments = f.store.snapshot().assessmentSources;
+  const groupId = first.flow?.groupId;
+  assert.ok(groupId);
+  const skip = { ...f.context(), type: 'skip_group_translation' as const, groupId };
+  assert.throws(() => f.act(skip), /拼写完成后/);
+  f.finishMemory();
+  const missed = f.day().learning?.queue[0];
+  assert.ok(missed);
+  f.act({
+    ...f.context(),
+    type: 'submit_spelling',
+    session: 'learning',
+    word: missed,
+    answer: 'incorrect',
+    advanceOnCorrect: false,
+  });
+  f.finishSpelling();
+  const before = f.day();
+  const groupWords = before.flow?.groupWords;
+  assert.ok(groupWords);
+  assert.throws(() => f.act({ ...skip, groupId: randomUUID() }), /当前组/);
+  const command = miniCommandSchema.parse({
+    requestId: randomUUID(),
+    expectedRevision: f.store.snapshot().revision,
+    action: skip,
+  });
+  const accepted = f.store.command(command);
+  assert.deepEqual(f.store.command(command), accepted);
+  assert.throws(() => f.act(skip), /当前组/);
+  const skipped = f.day();
+  assert.equal(skipped.flow?.groups[1]?.translationSkipped, true);
+  assert.deepEqual(skipped.flow?.groups[1]?.translationAttemptIds, []);
+  assert.deepEqual(skipped.flow?.groups[1]?.spelling, before.learning);
+  assert.equal(skipped.flow?.groupIndex, 3);
+  assert.deepEqual(skipped.translation, first.translation);
+  assert.equal(skipped.translationIndex, 2);
+  assert.deepEqual(skipped.flow?.translationWords, first.flow?.translationWords);
+  assert.deepEqual(skipped.directions, first.directions);
+  assert.deepEqual(accepted.assessmentSources, originalAssessments);
+  assert.equal(f.preview().completedNewCount, 4);
+  const events = accepted.scheduling.flow.events.filter((event) => event.sourceId === groupId);
+  assert.deepEqual(
+    events.map((event) => event.word),
+    groupWords,
+  );
+  assert.equal(new Set(events.map((event) => event.id)).size, groupWords.length);
+  for (const event of events) {
+    assert.equal(event.kind, 'completion');
+    assert.equal(event.nextDay, true);
+    assert.equal(event.meaning, null);
+    assert.equal(event.spelling, null);
+  }
+  assert.equal(
+    events.find((event) => event.word.spelling === missed.spelling)?.reviewCeilingDays,
+    2,
+  );
+
+  f.finishMemory();
+  f.finishSpelling();
+  const nextGroupId = f.day().flow?.groupId;
+  assert.ok(nextGroupId);
+  f.startWriting();
+  assert.equal(currentTranslation(f.day())?.id, `${first.id}/2`);
+  f.translate();
+  assert.throws(() => f.act({ ...skip, groupId: nextGroupId }), /已有翻译进度/);
+  assert.equal(currentTranslation(f.day())?.id, `${first.id}/3`);
+  f.translate();
+  assert.equal(f.preview().completedNewCount, 6);
+  assert.equal(f.preview().todayCompleted, true);
+  assert.equal(f.preview().dueCount, 0);
+  const finished = f.store.snapshot();
+  assert.equal(finished.assessmentSources.length, 4);
+  f.reopen();
+  assert.deepEqual(f.store.snapshot(), finished);
+  f.setDate('2026-11-18T02:00:00Z');
+  assert.equal(f.preview().dueCount, 6);
+});
+
+test('skipping the last group completes the daily plan and leaves no translation work', async (t) => {
+  const f = await fixture(t, 2, 2);
+  f.begin();
+  f.prepare();
+  f.finishMemory();
+  f.finishSpelling();
+  const groupId = f.day().flow?.groupId;
+  assert.ok(groupId);
+  f.act({ ...f.context(), type: 'skip_group_translation', groupId });
+  assert.equal(f.preview().todayCompleted, true);
+  assert.equal(f.preview().completedNewCount, 2);
+  assert.equal(f.preview().canContinue, false);
+  assert.equal(f.preview().canStartExtraGroup, true);
+  assert.deepEqual(f.day().translation, []);
+  assert.deepEqual(f.store.pendingAssessments(), []);
+});
+
+test('a group waiting for its first translation prompt can finish without the model', async (t) => {
+  const f = await fixture(t, 2, 2);
+  f.begin();
+  f.prepare();
+  f.finishMemory();
+  f.finishSpelling();
+  const before = f.day();
+  const groupId = before.flow?.groupId;
+  assert.ok(groupId);
+  f.act({ ...f.context(), type: 'complete_learning' });
+  assert.equal(f.day().phase, 'translation');
+  assert.equal(currentTranslation(f.day()), undefined);
+  f.act({ ...f.context(), type: 'skip_group_translation', groupId });
+  assert.deepEqual(f.day().flow?.groups.at(-1)?.spelling, before.learning);
+  assert.deepEqual(f.day().translation, []);
+  assert.equal(f.preview().completedNewCount, 2);
+});
+
+test('skipping an unanswered worksheet leaves the next group with an empty first draft', async (t) => {
+  const f = await fixture(t, 4, 2);
+  f.begin();
+  f.prepare();
+  f.finishMemory();
+  f.finishSpelling();
+  f.startWriting();
+  const first = currentTranslation(f.day());
+  const groupId = f.day().flow?.groupId;
+  assert.ok(first && groupId);
+  f.act({ ...f.context(), type: 'translation_draft', taskId: first.id, draft: '还没交卷' });
+  f.act({ ...f.context(), type: 'skip_group_translation', groupId });
+  f.finishMemory();
+  f.finishSpelling();
+  f.startWriting();
+  assert.equal(currentTranslation(f.day())?.id, first.id);
+  assert.notEqual(f.day().flow?.groupId, groupId);
+  assert.deepEqual(f.day().translation, []);
+  assert.equal(f.day().translationDraft, '');
+});
+
+test('the long-term no-translation plan finishes spelling groups and an extra group without writing', async (t) => {
+  const f = await fixture(t, 4, 2);
+  const original = f.store.snapshot().planning.longTerm;
+  const setPlan = (plan: typeof original) =>
+    f.act({ type: 'set_long_term_plan', target: 'daily', plan });
+  setPlan({ ...original, skipTranslation: true });
+  setPlan(original); // An older plan writer can omit the new preference.
+  f.reopen();
+  assert.equal(f.store.snapshot().planning.longTerm.skipTranslation, true);
+  f.begin();
+  f.prepare();
+  f.finishMemory();
+  const first = f.day().flow?.groupId;
+  assert.ok(first);
+  f.finishSpelling();
+  assert.equal(f.day().flow?.groups[0]?.id, first);
+  assert.equal(f.day().flow?.groups[0]?.translationSkipped, true);
+  assert.equal(f.preview().completedNewCount, 2);
+  assert.equal(f.day().learning, undefined);
+  f.finishMemory();
+  while (f.day().learning?.phase === 'spelling') {
+    const word = f.day().learning?.queue[0];
+    assert.ok(word);
+    f.act({
+      ...f.context(),
+      type: 'submit_spelling',
+      session: 'learning',
+      word,
+      answer: word.spelling,
+      advanceAfterCorrect: true,
+    });
+  }
+  assert.equal(f.preview().todayCompleted, true);
+  assert.equal(f.preview().completedNewCount, 4);
+  f.begin({ extraGroupForDate: f.preview().date });
+  f.prepare();
+  f.finishMemory();
+  f.finishSpelling();
+  assert.equal(f.preview().canContinue, false);
+  assert.equal(f.preview().completedNewCount, 6);
+  const final = f.store.snapshot();
+  assert.deepEqual(
+    f.day().flow?.groups.map((group) => group.translationSkipped),
+    [true, true, true],
+  );
+  assert.deepEqual(f.day().flow?.translationWords, []);
+  assert.deepEqual(f.day().translation, []);
+  assert.deepEqual(final.assessmentSources, []);
+  assert.equal(
+    final.scheduling.flow.events.filter((event) => event.kind === 'completion').length,
+    6,
+  );
+  f.reopen();
+  assert.deepEqual(f.store.snapshot(), final);
+  f.setDate('2026-11-18T02:00:00Z');
+  assert.equal(f.preview().dueCount, 6);
+});
+
+test('the no-translation setting preserves open writing and applies to a spelled group when resumed', async (t) => {
+  const f = await fixture(t, 3, 1);
+  const original = f.store.snapshot().planning.longTerm;
+  const setSkipTranslation = (skipTranslation: boolean) =>
+    f.act({ type: 'set_long_term_plan', target: 'daily', plan: { ...original, skipTranslation } });
+  f.begin();
+  f.prepare();
+  f.finishMemory();
+  f.finishSpelling();
+  f.startWriting();
+  const writing = currentTranslation(f.day());
+  assert.ok(writing);
+  setSkipTranslation(true);
+  assert.deepEqual(currentTranslation(f.day()), writing);
+  f.translate();
+  setSkipTranslation(false);
+  f.finishMemory();
+  f.finishSpelling();
+  assert.equal(f.day().learning?.phase, 'finished');
+  f.act({ ...f.context(), type: 'pause', paused: true });
+  setSkipTranslation(true);
+  assert.equal(f.preview().completedNewCount, 1);
+  f.begin();
+  assert.equal(f.preview().completedNewCount, 2);
+  assert.equal(f.day().flow?.groups[1]?.translationSkipped, true);
+  setSkipTranslation(false);
+  f.finishMemory();
+  f.finishSpelling();
+  f.startWriting();
+  assert.equal(currentTranslation(f.day())?.id, `${f.day().id}/1`);
+  f.translate();
+  assert.equal(f.preview().completedNewCount, 3);
+  assert.equal(f.store.snapshot().assessmentSources.length, 2);
 });
