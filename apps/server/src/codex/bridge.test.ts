@@ -20,7 +20,7 @@ async function fixture(t: TestContext, scenario = 'success', turnTimeoutMs = 1_0
       let result={};
       switch(m.method) {
         case 'initialize': result={userAgent:'Codex/0.153.4 test'}; break;
-        case 'account/read': result={account:scenario==='login'?null:{type:'chatgpt',email:'private@example.invalid'},requiresOpenaiAuth:true}; break;
+        case 'getAuthStatus': result={authMethod:scenario==='login'?null:'chatgpt',authToken:null,requiresOpenaiAuth:true}; break;
         case 'model/list':
           if (scenario === 'fail-first-probe') {
             const fs = require('node:fs');
@@ -173,6 +173,76 @@ test('cancellation during a running turn settles promptly without waiting for it
     { code: 'CODEX_CANCELLED' },
   );
   assert.ok(Date.now() - start < 5_000);
+});
+
+function holdTask(bridge: CodexBridge, priority?: PrepareOptions['priority']) {
+  const controller = new AbortController();
+  let connecting = false;
+  let started: () => void;
+  const entered = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const result = bridge.prepare({
+    ...options(controller),
+    priority,
+    onProgress: () => {
+      connecting = true;
+    },
+    onThread: () => started(),
+  });
+  // The fixture holds the turn open until cancellation or shutdown.
+  const done = result.catch((error: unknown) => error);
+  return {
+    connecting: () => connecting,
+    waitForStart: () =>
+      Promise.race([
+        entered,
+        done.then(() => assert.fail('Task stopped before entering the model')),
+      ]),
+    cancel: async () => {
+      controller.abort();
+      await assert.rejects(result, { code: 'CODEX_CANCELLED' });
+    },
+    result,
+  };
+}
+
+test('all bridges share three model turns with a foreground slot and foreground queue priority', async (t) => {
+  const batch = await fixture(t, 'hang', 10_000);
+  const live = await fixture(t, 'hang', 10_000);
+  const first = holdTask(batch, 'background');
+  const second = holdTask(batch, 'background');
+  await Promise.all([first.waitForStart(), second.waitForStart()]);
+  const third = holdTask(batch, 'background');
+  const lesson = holdTask(live);
+  await lesson.waitForStart();
+  assert.equal(third.connecting(), false);
+  const chat = holdTask(live);
+  await first.cancel();
+  await chat.waitForStart();
+  assert.equal(third.connecting(), false);
+  await lesson.cancel();
+  await third.waitForStart();
+  await Promise.all([second.cancel(), third.cancel(), chat.cancel()]);
+});
+
+test('cancelling or closing queued work never opens its connection and releases all later slots', async (t) => {
+  const live = await fixture(t, 'hang', 10_000);
+  const other = await fixture(t, 'hang', 10_000);
+  const active = Array.from({ length: 3 }, () => holdTask(live));
+  await Promise.all(active.map((task) => task.waitForStart()));
+  const cancelled = holdTask(live);
+  const stopped = holdTask(other, 'background');
+  const pending = Array.from({ length: 3 }, () => holdTask(live));
+  await cancelled.cancel();
+  await other.close();
+  await assert.rejects(stopped.result, { code: 'CODEX_CLOSED' });
+  await assert.rejects(other.prepare(options()), { code: 'CODEX_CLOSED' });
+  await Promise.all(active.map((task) => task.cancel()));
+  await Promise.all(pending.map((task) => task.waitForStart()));
+  assert.equal(cancelled.connecting(), false);
+  assert.equal(stopped.connecting(), false);
+  await Promise.all(pending.map((task) => task.cancel()));
 });
 
 test('isolated configuration overrides every inherited entry without modifying its input', () => {

@@ -4,8 +4,12 @@ import type { RuntimeStatus } from '@lingoweave/contracts';
 import { z } from 'zod';
 import { CodexError, CodexTransport, cancelledError } from './transport.js';
 
+const authStatusSchema = z.object({
+  authMethod: z.string().trim().min(1).nullable(),
+  requiresOpenaiAuth: z.boolean().nullable(),
+});
 const accountSchema = z.object({
-  account: z.object({ type: z.string() }).passthrough().nullable(),
+  account: z.object({ type: z.string().min(1) }).nullable(),
   requiresOpenaiAuth: z.boolean(),
 });
 const modelPageSchema = z.object({
@@ -89,6 +93,9 @@ export interface CodexBridgeOptions {
 
 export interface PrepareOptions {
   jobId: string;
+  priority?: 'foreground' | 'background';
+  /** Jobs that reconnect on their own must not also retry inside the child. */
+  retryAuthInJob?: boolean;
   model?: string;
   effort?: string;
   tools?: string[];
@@ -102,12 +109,68 @@ export interface PrepareOptions {
   signal: AbortSignal;
 }
 
+const closedError = () => new CodexError('CODEX_CLOSED', '学习服务正在关闭，请重新打开后再试。');
+
+/** All bridge instances in the service share these slots. Reserve one for foreground work. */
+class ModelTaskQueue {
+  private running = 0;
+  private runningBackground = 0;
+  private readonly foreground = new Set<() => void>();
+  private readonly background = new Set<() => void>();
+
+  async run<T>(
+    options: PrepareOptions,
+    shutdown: AbortSignal,
+    start: () => Promise<T>,
+  ): Promise<T> {
+    if (shutdown.aborted) throw closedError();
+    if (options.signal.aborted) throw cancelledError();
+    const background = options.priority === 'background';
+    const reserve = () => {
+      this.running++;
+      if (background) this.runningBackground++;
+    };
+    if (this.running < 3 && (!background || this.runningBackground < 2)) reserve();
+    else {
+      const waiting = background ? this.background : this.foreground;
+      const stop = AbortSignal.any([options.signal, shutdown]);
+      await new Promise<void>((resolve, reject) => {
+        const admit = () => {
+          waiting.delete(admit);
+          stop.removeEventListener('abort', cancel);
+          // Claim the released slot before another caller can enter.
+          reserve();
+          resolve();
+        };
+        const cancel = () => {
+          waiting.delete(admit);
+          reject(shutdown.aborted ? closedError() : cancelledError());
+        };
+        waiting.add(admit);
+        stop.addEventListener('abort', cancel, { once: true });
+      });
+    }
+    try {
+      return await start();
+    } finally {
+      this.running--;
+      if (background) this.runningBackground--;
+      const next =
+        this.foreground.values().next().value ??
+        (this.runningBackground < 2 ? this.background.values().next().value : undefined);
+      next?.();
+    }
+  }
+}
+
+const modelTasks = new ModelTaskQueue();
+
 /** Version-scoped app-server adapter. Learning results are committed through MCP. */
 export class CodexBridge {
   private readonly processes = new Set<CodexTransport>();
   private statusCache: { value: RuntimeStatus; expiresAt: number } | null = null;
   private pendingStatus: Promise<RuntimeStatus> | null = null;
-  private closed = false;
+  private readonly shutdown = new AbortController();
 
   constructor(private readonly options: CodexBridgeOptions) {}
 
@@ -126,7 +189,11 @@ export class CodexBridge {
     return this.pendingStatus;
   }
 
-  async prepare(options: PrepareOptions): Promise<{ threadId: string; model: string }> {
+  prepare(options: PrepareOptions): Promise<{ threadId: string; model: string }> {
+    return modelTasks.run(options, this.shutdown.signal, () => this.prepareNow(options));
+  }
+
+  private async prepareNow(options: PrepareOptions): Promise<{ threadId: string; model: string }> {
     if (options.signal.aborted) throw cancelledError();
     const process = await this.createProcess();
     const cancel = () => {
@@ -137,8 +204,7 @@ export class CodexBridge {
       if (options.signal.aborted) throw cancelledError();
       options.onProgress('正在连接本机 Codex…');
       await this.initialize(process);
-      const account = await this.readAccount(process);
-      if (!account.account && account.requiresOpenaiAuth)
+      if (!(await this.authenticated(process, options.retryAuthInJob)))
         throw new CodexError('CODEX_LOGIN_REQUIRED', '请先在本机 Codex 完成登录，再准备学习材料。');
       const models = await this.models(process);
       const selected = options.model
@@ -202,15 +268,15 @@ export class CodexBridge {
   }
 
   async close() {
-    this.closed = true;
+    this.shutdown.abort();
     await Promise.all([...this.processes].map((process) => process.close()));
     this.processes.clear();
   }
 
   private async createProcess() {
-    if (this.closed) throw new CodexError('CODEX_CLOSED', '学习服务正在关闭，请重新打开后再试。');
+    if (this.shutdown.signal.aborted) throw closedError();
     await mkdir(this.options.cwd, { recursive: true });
-    if (this.closed) throw new CodexError('CODEX_CLOSED', '学习服务正在关闭，请重新打开后再试。');
+    if (this.shutdown.signal.aborted) throw closedError();
     const childEnv = { ...globalThis.process.env };
     delete childEnv.OPENAI_API_KEY;
     delete childEnv.CODEX_API_KEY;
@@ -241,21 +307,41 @@ export class CodexBridge {
     return value.userAgent.match(/\/(\d+\.\d+\.\d+)/)?.[1] ?? null;
   }
 
-  private async readAccount(process: CodexTransport) {
-    const read = () => process.request('account/read', { refreshToken: false });
-    let response: unknown;
+  private async authenticated(process: CodexTransport, retryInJob = false): Promise<boolean> {
+    // The application only needs the login state. Fetching the profile can block
+    // on workspace routing even when the local Codex session is already valid.
+    let legacy = false;
+    const read = async () => {
+      if (!legacy) {
+        try {
+          const status = authStatusSchema.parse(
+            await process.request('getAuthStatus', { includeToken: false, refreshToken: false }),
+          );
+          return status.authMethod !== null || status.requiresOpenaiAuth === false;
+        } catch (error) {
+          // Only "method not found" indicates an older protocol. Never fall
+          // back after an explicit login requirement or malformed reply.
+          if (!(error instanceof CodexError) || error.rpcCode !== -32601) throw error;
+          legacy = true;
+        }
+      }
+      const profile = accountSchema.parse(
+        await process.request('account/read', { refreshToken: false }),
+      );
+      return profile.account !== null || !profile.requiresOpenaiAuth;
+    };
     try {
-      response = await read();
+      return await read();
     } catch (error) {
       if (
+        retryInJob ||
         !(error instanceof CodexError) ||
-        (error.code !== 'CODEX_TIMEOUT' && error.rpcCode !== -32603)
+        (error.code !== 'CODEX_TIMEOUT' && error.code !== 'CODEX_AUTH_UNAVAILABLE')
       )
         throw error;
       await delay(250);
-      response = await read();
+      return read();
     }
-    return accountSchema.parse(response);
   }
 
   private async models(process: CodexTransport) {
@@ -283,8 +369,7 @@ export class CodexBridge {
     try {
       process = await this.createProcess();
       version = await this.initialize(process);
-      const account = await this.readAccount(process);
-      const authenticated = account.account !== null || !account.requiresOpenaiAuth;
+      const authenticated = await this.authenticated(process);
       const models = authenticated ? await this.models(process) : [];
       return {
         available: true,

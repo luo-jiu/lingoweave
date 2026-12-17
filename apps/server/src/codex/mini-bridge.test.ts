@@ -36,6 +36,16 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   let result = {};
   switch(message.method) {
     case 'initialize': result = {userAgent:'Codex/0.153.4 test'}; break;
+    case 'getAuthStatus':
+      if (scenario.startsWith('account-') || scenario === 'workspace-timeout') {
+        send({id:message.id,error:{code:-32601,message:'method not found'}}); return;
+      }
+      if (scenario === 'status-error') {
+        send({id:message.id,error:{code:-32603,message:'private account details'}}); return;
+      }
+      if (scenario === 'status-invalid') break;
+      result = {authMethod:scenario === 'logged-out' ? null : 'chatgpt',requiresOpenaiAuth:true,authToken:null};
+      break;
     case 'account/read':
       accountReads++;
       if (scenario === 'workspace-timeout') {
@@ -115,7 +125,45 @@ function options(): PrepareOptions {
   };
 }
 
-test('account read recovers once per child during status and preparation', async (t) => {
+test('login checks use only the local auth method and request neither credentials nor a refresh', async (t) => {
+  const data = await fixture(t);
+  assert.equal((await data.bridge.status()).authenticated, true);
+  await data.bridge.prepare({ ...options(), retryAuthInJob: true });
+  const calls = await data.calls();
+  const checks = calls.filter((call) => call.method === 'getAuthStatus');
+  assert.equal(checks.length, 2);
+  for (const check of checks)
+    assert.deepEqual(check.params, { includeToken: false, refreshToken: false });
+  assert.equal(
+    calls.some((call) => call.method === 'account/read'),
+    false,
+  );
+  assert.equal(calls.filter((call) => call.method === 'turn/start').length, 1);
+});
+
+test('a lesson delegates transient auth failures to its single reconnect and never guesses login', async (t) => {
+  for (const [scenario, code, legacyReads] of [
+    ['status-error', 'CODEX_AUTH_UNAVAILABLE', 0],
+    ['logged-out', 'CODEX_LOGIN_REQUIRED', 0],
+    ['status-invalid', 'CODEX_PROTOCOL', 0],
+    ['account-persistent', 'CODEX_AUTH_UNAVAILABLE', 1],
+    ['workspace-timeout', 'CODEX_TIMEOUT', 1],
+  ] as const) {
+    const data = await fixture(t, scenario);
+    await assert.rejects(data.bridge.prepare({ ...options(), retryAuthInJob: true }), {
+      code,
+      message: /^(?!.*(?:private|32603|account\/read)).+$/,
+    });
+    const methods = (await data.calls()).map((call) => call.method);
+    assert.deepEqual(methods, [
+      'initialize',
+      'getAuthStatus',
+      ...(legacyReads ? ['account/read'] : []),
+    ]);
+  }
+});
+
+test('unsupported local auth checks fall back and recover once per child outside managed jobs', async (t) => {
   const data = await fixture(t, 'account-transient');
   assert.equal((await data.bridge.status()).authenticated, true);
   assert.equal((await data.bridge.prepare(options())).threadId, 'mini-thread');
@@ -130,7 +178,7 @@ test('a late account response cannot override a successful retry in the same chi
   assert.equal((await data.bridge.status()).authenticated, true);
   assert.deepEqual(
     (await data.calls()).map((call) => call.method),
-    ['initialize', 'account/read', 'account/read', 'model/list'],
+    ['initialize', 'getAuthStatus', 'account/read', 'account/read', 'model/list'],
   );
 });
 
@@ -143,7 +191,16 @@ test('workspace discovery timeouts show a network error after a bounded retry wi
   await assert.rejects(data.bridge.prepare(options()), { code: 'CODEX_TIMEOUT', message });
   assert.deepEqual(
     (await data.calls()).map((call) => call.method),
-    ['initialize', 'account/read', 'account/read', 'initialize', 'account/read', 'account/read'],
+    [
+      'initialize',
+      'getAuthStatus',
+      'account/read',
+      'account/read',
+      'initialize',
+      'getAuthStatus',
+      'account/read',
+      'account/read',
+    ],
   );
 });
 
@@ -154,10 +211,16 @@ test('persistent account errors stop at the bound and other rejections are not r
     ['turn-rejected', -32603, 0, 1],
   ] as const) {
     const data = await fixture(t, scenario);
-    await assert.rejects(data.bridge.prepare(options()), { code: 'CODEX_REQUEST_FAILED', rpcCode });
+    await assert.rejects(data.bridge.prepare(options()), {
+      code: scenario === 'account-persistent' ? 'CODEX_AUTH_UNAVAILABLE' : 'CODEX_REQUEST_FAILED',
+      rpcCode,
+    });
     const methods = (await data.calls()).map((call) => call.method);
     assert.equal(methods.filter((method) => method === 'initialize').length, 1);
-    assert.equal(methods.filter((method) => method === 'account/read').length, 1 + retries);
+    assert.equal(
+      methods.filter((method) => method === 'account/read').length,
+      scenario === 'turn-rejected' ? 0 : 1 + retries,
+    );
     assert.equal(methods.filter((method) => method === 'turn/start').length, turns);
   }
 });

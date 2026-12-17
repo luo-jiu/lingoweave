@@ -32,6 +32,10 @@ type PendingRequest = {
   timer: NodeJS.Timeout;
 };
 
+function isAuthRead(method: string) {
+  return method === 'getAuthStatus' || method === 'account/read';
+}
+
 export interface TransportOptions {
   executable: string;
   args: string[];
@@ -97,7 +101,7 @@ export class CodexTransport {
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         const error = new CodexError('CODEX_TIMEOUT', 'Codex 响应超时，请检查连接后重试。');
-        if (method === 'account/read') {
+        if (isAuthRead(method)) {
           // A late read-only reply is ignored by its original request ID.
           this.pending.delete(id);
           reject(error);
@@ -221,16 +225,23 @@ export class CodexTransport {
       clearTimeout(pending.timer);
       this.pending.delete(message.id);
       if (message.error) {
-        const workspaceTimedOut =
-          pending.method === 'account/read' &&
-          message.error.code === -32603 &&
-          /\bworkspace routing discovery timed out\b/i.test(message.error.message);
+        if (isAuthRead(pending.method) && message.error.code === -32603) {
+          const timedOut = /\bworkspace routing discovery timed out\b/i.test(message.error.message);
+          pending.reject(
+            new CodexError(
+              timedOut ? 'CODEX_TIMEOUT' : 'CODEX_AUTH_UNAVAILABLE',
+              timedOut
+                ? '连接 Codex 工作区超时。请检查网络连接后重试。'
+                : '暂时无法确认 Codex 登录状态，请稍后重试。',
+              message.error.code,
+            ),
+          );
+          return;
+        }
         pending.reject(
           new CodexError(
-            workspaceTimedOut ? 'CODEX_TIMEOUT' : 'CODEX_REQUEST_FAILED',
-            workspaceTimedOut
-              ? '连接 Codex 工作区超时。请检查网络连接后重试。'
-              : `Codex 拒绝了 ${pending.method} 请求（RPC ${message.error.code}）。`,
+            'CODEX_REQUEST_FAILED',
+            `Codex 拒绝了 ${pending.method} 请求（RPC ${message.error.code}）。`,
             message.error.code,
           ),
         );

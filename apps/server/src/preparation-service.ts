@@ -3,24 +3,12 @@ import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { RuntimeStatus } from '@lingoweave/contracts';
 import { LearningError, LearningStore } from './learning-store.js';
+import type { PrepareOptions } from './codex/bridge.js';
 import { CodexError } from './codex/transport.js';
 
 export interface PreparationRuntime {
   status(): Promise<RuntimeStatus>;
-  prepare(options: {
-    jobId: string;
-    model?: string;
-    effort?: string;
-    tools?: string[];
-    prompt?: string;
-    instructions: string;
-    mcp: { command: string; args: string[]; env: Record<string, string> };
-    skill?: { name: string; path: string };
-    onThread?: (thread: { threadId: string; model: string }) => void;
-    onText: (text: string) => void;
-    onProgress: (message: string) => void;
-    signal: AbortSignal;
-  }): Promise<{ threadId: string; model: string }>;
+  prepare(options: PrepareOptions): Promise<{ threadId: string; model: string }>;
   close(): Promise<void>;
 }
 
