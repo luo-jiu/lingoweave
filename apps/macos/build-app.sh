@@ -42,14 +42,13 @@ cp "$bin_dir/LingoWeaveMini" "$bundle/Contents/MacOS/LingoWeave"
 node scripts/package-mini-service.mjs "$resources/service"
 cp apps/macos/Info.plist "$bundle/Contents/Info.plist"
 iconset="$stage/app-icon.iconset"
-icon_source="$stage/app-icon.png"
-xcrun swift -sdk "$sdk_path" apps/macos/scripts/render-app-icon.swift apps/macos/assets/app-icon.png "$icon_source"
+icon_source="apps/macos/assets/app-icon.png"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$icon_source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   sips -z "$((size*2))" "$((size*2))" "$icon_source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil -c icns "$iconset" -o "$resources/app-icon.icns"
+iconutil -c icns "$iconset" -o "$resources/LingoWeave.icns"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 if [[ -e "$dest" ]]; then mv "$dest" "$stage/previous.app"; fi

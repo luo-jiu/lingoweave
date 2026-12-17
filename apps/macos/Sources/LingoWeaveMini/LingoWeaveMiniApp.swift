@@ -56,10 +56,7 @@ struct MiniTitleDragRegion: NSViewRepresentable {
 private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: MiniPanel?
     private let panelFocus = MiniPanelFocus()
-    private var statusItem: NSStatusItem?
-    private var statusMenu: NSMenu?
-    private var visibilityItem: NSMenuItem?
-    private var shortcutItem: NSMenuItem?
+    private let shortcutItem = NSMenuItem(title: "全局快捷键", action: nil, keyEquivalent: "")
     private var hotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private var memoryWindow: MiniDashboardWindowController?
@@ -85,10 +82,6 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let url = Bundle.main.url(forResource: "app-icon", withExtension: "icns"),
-           let icon = NSImage(contentsOf: url) {
-            NSApp.applicationIconImage = icon
-        }
         let panel = MiniPanel(
             contentRect: NSRect(x: 0, y: 0, width: 360, height: 300),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -123,7 +116,6 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                                                name: NSApplication.didHideNotification, object: NSApp)
         setPinned(false)
         setUpMainMenu()
-        setUpMenu()
         configureShortcut(Shortcut(rawValue: UserDefaults.standard.string(forKey: "globalShortcut") ?? "space") ?? .space)
         presentPanel()
     }
@@ -176,6 +168,7 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         let application = NSMenu(title: "语织")
         let settings = application.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
+        application.addItem(shortcutItem)
         application.addItem(.separator())
         application.addItem(withTitle: "隐藏语织", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = application.addItem(withTitle: "隐藏其他应用", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -240,46 +233,6 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         panel?.level = pinned ? .floating : .normal
     }
 
-    private func setUpMenu() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            #if DEBUG
-            button.image = NSImage(systemSymbolName: "hammer", accessibilityDescription: "语织 Dev")
-            button.setAccessibilityLabel("显示语织 Dev")
-            #else
-            button.image = NSImage(systemSymbolName: "book.closed", accessibilityDescription: "语织")
-            button.setAccessibilityLabel("显示语织")
-            #endif
-            button.toolTip = "点击显示语织，右键打开菜单"
-            button.target = self
-            button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
-
-        let menu = NSMenu()
-        let visibility = NSMenuItem(title: "显示词卡", action: #selector(togglePanel), keyEquivalent: "")
-        visibility.target = self
-        menu.addItem(visibility)
-        let memory = NSMenuItem(title: "记忆曲线…", action: #selector(openMemoryWindow), keyEquivalent: "")
-        memory.target = self
-        menu.addItem(memory)
-        let dataOverview = NSMenuItem(title: "数据总览…", action: #selector(openDataOverviewWindow), keyEquivalent: "")
-        dataOverview.target = self
-        menu.addItem(dataOverview)
-        let shortcut = NSMenuItem(title: "全局快捷键", action: nil, keyEquivalent: "")
-        shortcut.submenu = NSMenu()
-        shortcutItem = shortcut
-        menu.addItem(shortcut)
-        menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出语织", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.target = NSApp
-        menu.addItem(quit)
-
-        statusItem = item
-        statusMenu = menu
-        visibilityItem = visibility
-    }
-
     private func configureShortcut(_ choice: Shortcut) {
         if let hotKey { UnregisterEventHotKey(hotKey); self.hotKey = nil }
         UserDefaults.standard.set(choice.rawValue, forKey: "globalShortcut")
@@ -307,22 +260,22 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                                             GetApplicationEventTarget(), 0, &hotKey)
             }
         }
-        shortcutItem?.title = status == noErr ? "全局快捷键 · \(choice.label)" : "全局快捷键 · 被占用"
-        let menu = shortcutItem?.submenu
-        menu?.removeAllItems()
+        shortcutItem.title = status == noErr ? "全局快捷键 · \(choice.label)" : "全局快捷键 · 被占用"
+        let menu = NSMenu()
         for option in Shortcut.allCases {
             let item = NSMenuItem(title: option.label, action: #selector(selectShortcut(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = option.rawValue
             item.state = option == choice ? .on : .off
-            menu?.addItem(item)
+            menu.addItem(item)
         }
         if status != noErr {
-            menu?.addItem(.separator())
+            menu.addItem(.separator())
             let message = NSMenuItem(title: "\(choice.label) 无法注册，请选择其他快捷键", action: nil, keyEquivalent: "")
             message.isEnabled = false
-            menu?.addItem(message)
+            menu.addItem(message)
         }
+        shortcutItem.submenu = menu
     }
 
     @objc private func selectShortcut(_ sender: NSMenuItem) {
@@ -362,25 +315,6 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         NotificationCenter.default.post(name: .miniOpenSettings, object: nil)
     }
 
-    @objc private func statusItemClicked(_ button: NSStatusBarButton) {
-        let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp
-            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
-            let bottom = button.isFlipped ? button.bounds.maxY : button.bounds.minY
-            statusMenu?.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: bottom), in: button)
-        } else {
-            showPanel()
-        }
-    }
-
-    @objc private func togglePanel() {
-        if panel?.isVisible == true {
-            hidePanel()
-        } else {
-            showPanel()
-        }
-    }
-
     @objc private func showPanel() {
         presentPanel()
         NSApp.activate(ignoringOtherApps: true)
@@ -391,13 +325,11 @@ private final class MiniAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         if panel.isMiniaturized { panel.deminiaturize(nil) }
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
-        visibilityItem?.title = "隐藏词卡"
         NotificationCenter.default.post(name: .miniWindowVisibilityChanged, object: true)
     }
 
     private func hidePanel() {
         panel?.orderOut(nil)
-        visibilityItem?.title = "显示词卡"
         NotificationCenter.default.post(name: .miniWindowVisibilityChanged, object: false)
     }
 }
