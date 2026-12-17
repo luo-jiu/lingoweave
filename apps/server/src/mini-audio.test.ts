@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import type {
@@ -170,6 +171,209 @@ test('word synthesis sends the exact spelling with its recorded short-word param
   assert.equal(cached.asset?.profile.temperature, 0.3);
   assert.equal(cached.asset?.profile.maxTokens, 64);
   assert.equal(cached.asset?.profile.generationVersion, 'v1/word-2');
+});
+
+const lessonAudio: MiniAudioTarget = {
+  kind: 'sentence',
+  sentence: { word, english: 'I eat an apple.', chinese: '我吃一个苹果。' },
+};
+
+test('prewarmed files are counted but stay out of snapshots and study facts until foreground use', async (t) => {
+  const { service, store, study, runtime, directory, filename } = await fixture(t);
+  const before = service.snapshot();
+  const facts = study.snapshot();
+  assert.deepEqual(await service.prewarm(target), { status: 'created' });
+  assert.deepEqual(await service.prewarm(lessonAudio), { status: 'created' });
+  assert.equal(runtime.calls.length, 2);
+  assert.equal(runtime.calls[0]?.parameters?.kind, 'word');
+  assert.equal(runtime.calls[1]?.text, 'I eat an apple.');
+  assert.equal(runtime.calls[1]?.parameters?.kind, 'sentence');
+  const metrics = store.dataMetrics();
+  assert.equal(metrics.wordAssets, 1);
+  assert.equal(metrics.sentenceAssets, 1);
+  assert.equal(metrics.currentAssets, 2);
+  assert.equal(metrics.previousAssets, 0);
+  assert.equal(metrics.pendingJobs, 0);
+  assert.deepEqual(service.snapshot(), before);
+  assert.deepEqual(study.snapshot(), facts);
+  const first = (await service.lookup(lessonAudio)).asset;
+  assert.ok(first);
+  assert.deepEqual((await service.file(first.id)).data, wave());
+  assert.deepEqual(service.snapshot(), before);
+  await service.close();
+  const reopenedRuntime = new FakeRuntime();
+  reopenedRuntime.available = false;
+  const reopened = new MiniAudioService(study, new MiniAudioStore(filename, now), reopenedRuntime, {
+    directory: join(directory, 'audio'),
+    now,
+  });
+  try {
+    assert.deepEqual(await reopened.prewarm(lessonAudio), { status: 'ready' });
+    const input = request({ target: lessonAudio });
+    const acquired = await reopened.request(input);
+    assert.equal(acquired.job, null);
+    assert.equal(acquired.asset?.id, first.id);
+    assert.deepEqual((await reopened.request(input)).asset, first);
+    assert.deepEqual(reopened.snapshot().assets, [first]);
+    assert.equal(reopened.store.dataMetrics().assets.length, 2);
+    assert.deepEqual(reopened.snapshot().playbacks, []);
+    assert.deepEqual(study.snapshot(), facts);
+    assert.equal(reopenedRuntime.calls.length, 0);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('checking or extending a prewarmed library does not read or rewrite the foreground JSON', async (t) => {
+  const { service, runtime } = await fixture(t);
+  const original = await service.request(request());
+  assert.ok(original.job);
+  const finished = await settled(service, original.job.id);
+  assert.ok(finished.assetId);
+  const prepare = DatabaseSync.prototype.prepare;
+  const historyQueries: string[] = [];
+  const mock = t.mock.method(
+    DatabaseSync.prototype,
+    'prepare',
+    function (this: DatabaseSync, sql: string) {
+      if (/\baudio_state\b/i.test(sql)) historyQueries.push(sql);
+      return prepare.call(this, sql);
+    },
+  );
+  assert.deepEqual(await service.prewarm(target), { status: 'ready' });
+  assert.deepEqual(await service.prewarm(lessonAudio), { status: 'created' });
+  assert.deepEqual(await service.prewarm(lessonAudio), { status: 'ready' });
+  assert.ok((await service.request(request({ target: lessonAudio }))).asset);
+  const one = await service.request(request());
+  assert.ok(one.asset);
+  one.asset.targetKey = 'modified-by-consumer';
+  const two = await service.request(request());
+  assert.equal(two.asset?.id, finished.assetId);
+  assert.notEqual(two.asset?.targetKey, one.asset.targetKey);
+  mock.mock.restore();
+  assert.deepEqual(historyQueries, []);
+  assert.equal(runtime.calls.length, 2);
+});
+
+test('a v1 database upgrades in place and repeated activation survives reopening without changing playback history', async (t) => {
+  const { service, study, directory, filename } = await fixture(t);
+  const input = request();
+  const original = await service.request(input);
+  assert.ok(original.job);
+  await settled(service, original.job.id);
+  const before = service.snapshot();
+  await service.close();
+  const legacy = new DatabaseSync(filename);
+  try {
+    legacy.exec('DROP TABLE audio_activated; DROP TABLE audio_prewarm; PRAGMA user_version=1');
+  } finally {
+    legacy.close();
+  }
+  const runtime = new FakeRuntime();
+  const open = () =>
+    new MiniAudioService(study, new MiniAudioStore(filename, now), runtime, {
+      directory: join(directory, 'audio'),
+      now,
+    });
+  const upgraded = open();
+  try {
+    assert.deepEqual(upgraded.snapshot(), before);
+    assert.equal((await upgraded.request(input)).asset?.id, before.assets[0]?.id);
+    assert.deepEqual(await upgraded.prewarm(target), { status: 'ready' });
+    assert.deepEqual(await upgraded.prewarm(lessonAudio), { status: 'created' });
+    assert.deepEqual(upgraded.snapshot(), before);
+    const first = await upgraded.request(request({ target: lessonAudio }));
+    const second = await upgraded.request(request({ target: lessonAudio }));
+    assert.equal(first.asset?.id, second.asset?.id);
+    assert.equal(upgraded.snapshot().revision, before.revision + 1);
+  } finally {
+    await upgraded.close();
+  }
+  const reopened = open();
+  try {
+    assert.equal(reopened.snapshot().assets.length, 2);
+    assert.deepEqual(reopened.snapshot().playbacks, before.playbacks);
+    assert.deepEqual(reopened.snapshot().jobs, before.jobs);
+    assert.deepEqual(await reopened.prewarm(lessonAudio), { status: 'ready' });
+    assert.equal(runtime.calls.length, 1);
+  } finally {
+    await reopened.close();
+  }
+});
+
+function gate() {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+test('the foreground queue owns the worker and can join an in-flight prewarm without synthesizing twice', async (t) => {
+  const { service, runtime, store } = await fixture(t);
+  const started = gate(),
+    finish = gate();
+  runtime.behavior = async (input) => {
+    started.release();
+    await finish.promise;
+    await writeFile(input.outputFile, wave());
+  };
+  const background = service.prewarm(lessonAudio);
+  await started.promise;
+  try {
+    assert.deepEqual(await service.prewarm(target), { status: 'busy' });
+    assert.deepEqual(store.jobs(), []);
+    const shared = await service.request(request({ target: lessonAudio }));
+    const other = await service.request(request());
+    assert.ok(shared.job && other.job);
+    assert.equal(runtime.calls.length, 1);
+    finish.release();
+    assert.deepEqual(await background, { status: 'created' });
+    assert.deepEqual(await service.prewarm(target), { status: 'busy' });
+    const completed = await settled(service, shared.job.id);
+    assert.equal(completed.status, 'completed');
+    assert.ok(service.snapshot().assets.some((asset) => asset.id === completed.assetId));
+    assert.equal((await settled(service, other.job.id)).status, 'completed');
+    assert.deepEqual(
+      runtime.calls.map((call) => call.text),
+      ['I eat an apple.', 'apple'],
+    );
+    assert.equal(store.dataMetrics().assets.length, 2);
+  } finally {
+    finish.release();
+  }
+});
+
+test('aborted and invalid prewarms leave no file or job and later requests can retry', async (t) => {
+  const { service, runtime, directory, store } = await fixture(t);
+  const controller = new AbortController();
+  runtime.behavior = async (input) => {
+    await writeFile(input.outputFile, wave());
+    controller.abort();
+  };
+  await assert.rejects(service.prewarm(target, controller.signal), { name: 'AbortError' });
+  runtime.behavior = (input) => writeFile(input.outputFile, 'invalid');
+  await assert.rejects(service.prewarm(target), { code: 'AUDIO_FILE_INVALID' });
+  assert.deepEqual(await readdir(join(directory, 'audio')), []);
+  assert.equal(store.dataMetrics().currentAssets, 0);
+  assert.deepEqual(store.jobs(), []);
+  runtime.behavior = null;
+  assert.deepEqual(await service.prewarm(target), { status: 'created' });
+  const cached = (await service.lookup(target)).asset;
+  assert.ok(cached);
+  await writeFile(join(directory, 'audio', cached.fileName), Buffer.alloc(cached.bytes));
+  assert.deepEqual(await service.prewarm(target), { status: 'created' });
+  const repaired = (await service.lookup(target)).asset;
+  assert.ok(repaired && repaired.id !== cached.id);
+  const regenerate = await service.request(request({ operation: 'regenerate', voice: 'aiden' }));
+  assert.ok(regenerate.job);
+  assert.equal(regenerate.asset?.id, repaired.id);
+  const replacement = await settled(service, regenerate.job.id);
+  assert.equal(replacement.status, 'completed');
+  assert.equal((await service.request(request())).asset?.id, replacement.assetId);
+  assert.equal((await service.file(repaired.id)).asset.voice, 'ryan');
+  assert.equal(store.dataMetrics().currentAssets, 1);
+  assert.equal(store.dataMetrics().previousAssets, 2);
 });
 
 test('rejected word audio retries on the remaining voices and only publishes the accepted attempt', async (t) => {

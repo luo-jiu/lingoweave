@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -17,13 +17,18 @@ import {
   type MiniAudioRequest,
   type MiniAudioResult,
   type MiniAudioTarget,
+  type MiniAudioVoice,
   type MiniCommand,
   type MiniReviewSession,
   type MiniSnapshot,
   type MiniWord,
 } from '@lingoweave/contracts';
 import { LearningError } from './learning-store.js';
-import { MiniAudioStore, type AudioGenerationInput } from './mini-audio-store.js';
+import {
+  MiniAudioStore,
+  pickMiniAudioVoice,
+  type AudioGenerationInput,
+} from './mini-audio-store.js';
 import type { MiniTtsRuntime } from './mini-audio-runtime.js';
 import type { MiniStore } from './mini-store.js';
 import {
@@ -184,8 +189,16 @@ export function inspectMiniWav(data: Buffer) {
   };
 }
 
+type PrewarmResult = { status: 'ready' | 'created' | 'busy' };
+
 export class MiniAudioService {
   private active: { id: string; controller: AbortController; promise: Promise<void> } | null = null;
+  private prewarming: {
+    controller: AbortController;
+    promise: Promise<PrewarmResult>;
+    foregroundQueued: boolean;
+  } | null = null;
+  private foregroundRequests = 0;
   private closing = false;
   private readonly now: () => Date;
   constructor(
@@ -228,10 +241,13 @@ export class MiniAudioService {
     }
   }
   private async fallback(target: MiniAudioTarget) {
+    const key = digest(identity(target));
     const candidates = this.store
       .assets()
-      .filter((asset) => digest(identity(asset.target)) === digest(identity(target)))
-      .reverse();
+      .filter((asset) => digest(identity(asset.target)) === key)
+      .reverse()
+      .concat(this.store.prewarmedFor(key))
+      .sort((a, b) => b.createdAt - a.createdAt);
     for (const asset of candidates)
       if (this.store.current(asset.targetKey)?.id === asset.id && (await this.usable(asset)))
         return asset;
@@ -276,6 +292,17 @@ export class MiniAudioService {
   }
   async request(raw: MiniAudioRequest, beforeCommit?: () => void): Promise<MiniAudioResult> {
     if (this.closing) throw new LearningError('AUDIO_CLOSED', '语音服务正在关闭。', 503);
+    this.foregroundRequests++;
+    try {
+      return await this.requestForeground(raw, beforeCommit);
+    } finally {
+      this.foregroundRequests--;
+    }
+  }
+  private async requestForeground(
+    raw: MiniAudioRequest,
+    beforeCommit?: () => void,
+  ): Promise<MiniAudioResult> {
     const input = miniAudioRequestSchema.parse(raw),
       replay = this.store.replayRequest(input);
     if (replay) return replay;
@@ -311,8 +338,63 @@ export class MiniAudioService {
     if (result.dispatch) this.drain();
     return result.result;
   }
+  async prewarm(raw: MiniAudioTarget, signal?: AbortSignal): Promise<PrewarmResult> {
+    if (this.closing) throw new LearningError('AUDIO_CLOSED', '语音服务正在关闭。', 503);
+    const target = miniAudioTargetSchema.parse(raw);
+    signal?.throwIfAborted();
+    if (this.active || this.prewarming || this.foregroundRequests) return { status: 'busy' };
+    const controller = new AbortController();
+    const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    const task = {
+      controller,
+      promise: Promise.resolve().then(() => this.warmOne(target, combined)),
+      foregroundQueued: false,
+    };
+    this.prewarming = task;
+    try {
+      return await task.promise;
+    } finally {
+      this.prewarming = null;
+      if (task.foregroundQueued) this.drain();
+    }
+  }
+  private async warmOne(target: MiniAudioTarget, signal: AbortSignal): Promise<PrewarmResult> {
+    const status = await this.runtime.status();
+    signal.throwIfAborted();
+    const available = status.available && status.profile;
+    const existing = available
+      ? await this.currentAsset(target, available)
+      : await this.fallback(target);
+    signal.throwIfAborted();
+    if (existing) return { status: 'ready' };
+    if (!available)
+      throw new LearningError('TTS_UNAVAILABLE', status.error ?? '本地语音不可用。', 503);
+    // Yield while checking the cache. Once the worker starts an utterance it must
+    // finish it before taking foreground work, or the entire model must reload.
+    if (this.prewarming?.foregroundQueued || this.foregroundRequests) return { status: 'busy' };
+    const input = generation(target, available);
+    try {
+      await this.synthesize(
+        randomUUID(),
+        input,
+        keyFor(input),
+        pickMiniAudioVoice(this.options.random),
+        signal,
+        (asset) => this.store.savePrewarmed(digest(identity(target)), asset),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof LearningError) throw error;
+      throw new LearningError('TTS_GENERATION_FAILED', '本地音频预生成失败，已有音频保留。', 503);
+    }
+    return { status: 'created' };
+  }
   private drain() {
     if (this.active || this.closing) return;
+    if (this.prewarming) {
+      this.prewarming.foregroundQueued = true;
+      return;
+    }
     const job = this.store.jobs().find((job) => job.status === 'queued');
     if (!job) return;
     const controller = new AbortController(),
@@ -326,49 +408,22 @@ export class MiniAudioService {
   }
   private async run(id: string, signal: AbortSignal) {
     const job = this.store.job(id),
-      input = this.store.input(id),
-      temporary = join(this.options.directory, `${id}.tmp.wav`),
-      destination = join(this.options.directory, `${id}.wav`);
+      input = this.store.input(id);
     try {
       if (signal.aborted) return;
-      await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-      await rm(temporary, { force: true });
+      // A cache miss can be enqueued while a background synthesis of the
+      // very same target is in progress. Hand it to the original foreground job.
+      if (job.operation === 'ensure') {
+        const cached = this.store.current(job.targetKey);
+        if (cached && (await this.usable(cached))) {
+          this.store.complete(id, cached);
+          return;
+        }
+      }
       this.store.update(id, 'running', '正在生成本地语音…');
-      await this.runtime.generate({
-        text: input.text,
-        voice: job.voice,
-        instructions: input.instructions,
-        parameters: {
-          kind: input.target.kind,
-          temperature: input.profile.temperature,
-          maxTokens: input.profile.maxTokens,
-          maximumDurationSeconds:
-            input.target.kind === 'word' ? wordMaximumDuration(input.text) : 120,
-        },
-        outputFile: temporary,
-        signal,
-      });
-      if (signal.aborted) throw new Error('Interrupted');
-      const info = await stat(temporary);
-      if (info.size > 20 * 1024 * 1024) throw new Error('Oversized audio');
-      const details = inspectMiniWav(await readFile(temporary));
-      validateDuration(input.target, details.durationSeconds);
-      await chmod(temporary, 0o600);
-      await rename(temporary, destination);
-      this.store.complete(id, {
-        id,
-        targetKey: job.targetKey,
-        target: input.target,
-        text: input.text,
-        normalizedText: input.normalizedText,
-        language: 'English',
-        voice: job.voice,
-        profile: input.profile,
-        instructions: input.instructions,
-        fileName: `${id}.wav`,
-        ...details,
-        createdAt: swiftTime(this.now()),
-      });
+      await this.synthesize(id, input, job.targetKey, job.voice, signal, (asset) =>
+        this.store.complete(id, asset),
+      );
     } catch (error) {
       if (this.store.job(id).status !== 'completed') {
         try {
@@ -385,10 +440,64 @@ export class MiniAudioService {
             'LingoWeave could not save an audio task failure. Check local storage before retrying.',
           );
         }
-        await rm(destination, { force: true }).catch(() => {});
       }
-    } finally {
-      await rm(temporary, { force: true }).catch(() => {});
+    }
+  }
+  private async synthesize(
+    id: string,
+    input: AudioGenerationInput,
+    targetKey: string,
+    voice: MiniAudioVoice,
+    signal: AbortSignal,
+    commit: (asset: MiniAudioAsset) => void,
+  ) {
+    const temporary = join(this.options.directory, `${id}.tmp.wav`),
+      destination = join(this.options.directory, `${id}.wav`);
+    let cleanup = temporary;
+    try {
+      await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
+      await rm(temporary, { force: true });
+      signal.throwIfAborted();
+      await this.runtime.generate({
+        text: input.text,
+        voice,
+        instructions: input.instructions,
+        parameters: {
+          kind: input.target.kind,
+          temperature: input.profile.temperature,
+          maxTokens: input.profile.maxTokens,
+          maximumDurationSeconds:
+            input.target.kind === 'word' ? wordMaximumDuration(input.text) : 120,
+        },
+        outputFile: temporary,
+        signal,
+      });
+      signal.throwIfAborted();
+      const info = await stat(temporary);
+      if (info.size > 20 * 1024 * 1024) throw new Error('Oversized audio');
+      const details = inspectMiniWav(await readFile(temporary));
+      validateDuration(input.target, details.durationSeconds);
+      await chmod(temporary, 0o600);
+      await rename(temporary, destination);
+      cleanup = destination;
+      signal.throwIfAborted();
+      commit({
+        id,
+        targetKey,
+        target: input.target,
+        text: input.text,
+        normalizedText: input.normalizedText,
+        language: 'English',
+        voice,
+        profile: input.profile,
+        instructions: input.instructions,
+        fileName: `${id}.wav`,
+        ...details,
+        createdAt: swiftTime(this.now()),
+      });
+    } catch (error) {
+      await rm(cleanup, { force: true }).catch(() => {});
+      throw error;
     }
   }
   async file(id: string) {
@@ -776,9 +885,12 @@ export class MiniAudioService {
     if (this.closing) return;
     this.closing = true;
     const active = this.active;
+    const prewarming = this.prewarming;
     active?.controller.abort();
+    prewarming?.controller.abort();
     await this.runtime.close();
     await active?.promise;
+    await prewarming?.promise.catch(() => {});
     this.store.close();
   }
 }

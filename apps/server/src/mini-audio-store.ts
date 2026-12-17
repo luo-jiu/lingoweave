@@ -28,6 +28,10 @@ import { LearningError } from './learning-store.js';
 import { swiftTime } from './mini-study.js';
 
 const bodyRow = z.object({ body: z.string() });
+const assetFileSchema = z.object({
+  id: miniAudioAssetSchema.shape.id,
+  fileName: miniAudioAssetSchema.shape.fileName,
+});
 const referenceSchema = z.object({
   targetKey: z.string(),
   jobId: z.string().nullable(),
@@ -50,11 +54,15 @@ export type AudioGenerationInput = z.infer<typeof inputSchema>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const busy = (job: MiniAudioJob) => job.status === 'queued' || job.status === 'running';
 
-function pickVoice(jobs: MiniAudioJob[], targetKey: string, random: () => number): MiniAudioVoice {
+export function pickMiniAudioVoice(
+  random: () => number = Math.random,
+  jobs: MiniAudioJob[] = [],
+  targetKey?: string,
+): MiniAudioVoice {
   let candidates = miniAudioVoiceSchema.options;
   for (let i = jobs.length - 1; i >= 0 && candidates.length > 1; i--) {
     const previous = jobs[i];
-    if (previous?.targetKey !== targetKey) continue;
+    if (!previous || previous.targetKey !== targetKey) continue;
     if (previous.status !== 'failed') break;
     candidates = candidates.filter((voice) => voice !== previous.voice);
   }
@@ -68,6 +76,8 @@ function pickVoice(jobs: MiniAudioJob[], targetKey: string, random: () => number
 export class MiniAudioStore {
   private phraseHistory?: { changes: number; items: { sentence: MiniSentence; at: number }[] };
   private readonly db: DatabaseSync;
+  // Asset metadata is append-only. Resolve current pointers from SQLite on each access.
+  private readonly committedAssets = new Map<string, MiniAudioAsset>();
   private closed = false;
   constructor(
     filename: string,
@@ -80,20 +90,27 @@ export class MiniAudioStore {
       const version = z
         .object({ user_version: z.number().int() })
         .parse(this.db.prepare('PRAGMA user_version').get()).user_version;
-      if (version > 1) throw new Error('Audio data was created by a newer LingoWeave version.');
-      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+      if (version > 2) throw new Error('Audio data was created by a newer LingoWeave version.');
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
+      if (version < 2)
+        this.transaction(() => {
+          this.db.exec(`
         CREATE TABLE IF NOT EXISTS audio_state(id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS audio_requests(id TEXT PRIMARY KEY,hash TEXT NOT NULL,result TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS audio_current(target_key TEXT PRIMARY KEY,asset_id TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS audio_prewarm(asset_id TEXT PRIMARY KEY,identity_key TEXT NOT NULL,body TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS audio_prewarm_identity ON audio_prewarm(identity_key);
+        CREATE TABLE IF NOT EXISTS audio_activated(asset_id TEXT PRIMARY KEY REFERENCES audio_prewarm(asset_id));
         CREATE TABLE IF NOT EXISTS audio_inputs(id TEXT PRIMARY KEY,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS audio_authorizations(id TEXT PRIMARY KEY,hash TEXT NOT NULL,body TEXT NOT NULL);
-        PRAGMA user_version=1;`);
+        PRAGMA user_version=2;`);
+        });
       this.db
         .prepare('INSERT OR IGNORE INTO audio_state(id,body) VALUES(1,?)')
         .run(
           JSON.stringify({ schemaVersion: 1, revision: 0, assets: [], jobs: [], playbacks: [] }),
         );
-      this.raw();
+      for (const asset of this.raw().assets) this.committedAssets.set(asset.id, asset);
     } catch (error) {
       this.db.close();
       throw error;
@@ -106,24 +123,48 @@ export class MiniAudioStore {
       ),
     );
   }
-  snapshot(): MiniAudioSnapshot {
+  private visible() {
     const state = this.raw();
+    const activated = this.db
+      .prepare(
+        `SELECT body FROM audio_activated AS used
+         JOIN audio_prewarm USING(asset_id) ORDER BY used.rowid`,
+      )
+      .all();
+    for (const row of activated)
+      state.assets.push(miniAudioAssetSchema.parse(JSON.parse(bodyRow.parse(row).body)));
+    // Each activation is append-only and becomes visible exactly once.
+    state.revision += activated.length;
+    return state;
+  }
+  snapshot(): MiniAudioSnapshot {
+    const state = this.visible();
     return { ...state, jobs: state.jobs.slice(-100), playbacks: state.playbacks.slice(-200) };
   }
   dataMetrics() {
     const state = this.raw();
-    const currentIds = new Set(
-      this.db
-        .prepare('SELECT asset_id FROM audio_current')
-        .all()
-        .map((row) => z.object({ asset_id: z.string() }).parse(row).asset_id),
-    );
+    const staged = this.db
+      .prepare(
+        `SELECT asset_id AS id, json_extract(body,'$.fileName') AS fileName,
+          json_extract(body,'$.target.kind') AS kind FROM audio_prewarm`,
+      )
+      .all();
+    const currentAssets = z
+      .number()
+      .parse(this.db.prepare('SELECT COUNT(*) AS n FROM audio_current').get()?.n);
     return {
-      assets: state.assets.map((asset) => ({ id: asset.id, fileName: asset.fileName })),
-      wordAssets: state.assets.filter((asset) => asset.target.kind === 'word').length,
-      sentenceAssets: state.assets.filter((asset) => asset.target.kind === 'sentence').length,
-      currentAssets: state.assets.filter((asset) => currentIds.has(asset.id)).length,
-      previousAssets: state.assets.filter((asset) => !currentIds.has(asset.id)).length,
+      assets: [
+        ...state.assets.map((asset) => ({ id: asset.id, fileName: asset.fileName })),
+        ...staged.map((row) => assetFileSchema.parse(row)),
+      ],
+      wordAssets:
+        state.assets.filter((asset) => asset.target.kind === 'word').length +
+        staged.filter((row) => row.kind === 'word').length,
+      sentenceAssets:
+        state.assets.filter((asset) => asset.target.kind === 'sentence').length +
+        staged.filter((row) => row.kind === 'sentence').length,
+      currentAssets,
+      previousAssets: state.assets.length + staged.length - currentAssets,
       pendingJobs: state.jobs.filter((job) => job.status === 'queued' || job.status === 'running')
         .length,
       failedJobs: state.jobs.filter(
@@ -134,7 +175,7 @@ export class MiniAudioStore {
   heardSentences() {
     const changes = z.number().parse(this.db.prepare('SELECT total_changes() AS n').get()?.n);
     if (this.phraseHistory?.changes === changes) return this.phraseHistory.items;
-    const state = this.raw();
+    const state = this.visible();
     const starts = new Map<string, number>();
     for (const playback of state.playbacks) {
       if (
@@ -161,26 +202,36 @@ export class MiniAudioStore {
     return this.raw().jobs;
   }
   assets() {
-    return this.raw().assets;
+    return this.visible().assets;
   }
-  private atomic<T>(operation: (state: MiniAudioSnapshot) => T): T {
+  private transaction<T>(operation: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const state = this.raw();
-      const before = JSON.stringify(state);
-      const result = operation(state);
-      if (JSON.stringify(state) !== before) {
-        state.revision++;
-        this.db
-          .prepare('UPDATE audio_state SET body=? WHERE id=1')
-          .run(JSON.stringify(miniAudioSnapshotSchema.parse(state)));
-      }
+      const result = operation();
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+  private atomic<T>(operation: (state: MiniAudioSnapshot) => T): T {
+    let added: MiniAudioAsset[] = [];
+    const result = this.transaction(() => {
+      const state = this.raw();
+      const previousLength = state.assets.length;
+      const before = JSON.stringify(state);
+      const value = operation(state);
+      if (JSON.stringify(state) !== before) {
+        state.revision++;
+        const saved = miniAudioSnapshotSchema.parse(state);
+        added = saved.assets.slice(previousLength);
+        this.db.prepare('UPDATE audio_state SET body=? WHERE id=1').run(JSON.stringify(saved));
+      }
+      return value;
+    });
+    for (const asset of added) this.committedAssets.set(asset.id, asset);
+    return result;
   }
   private previous(id: string, input: unknown): string | null {
     const row = this.db
@@ -203,6 +254,12 @@ export class MiniAudioStore {
     return value;
   }
   asset(id: string): MiniAudioAsset {
+    const cached = this.committedAssets.get(id.toLowerCase());
+    if (cached) return structuredClone(cached);
+    const staged = this.db
+      .prepare('SELECT body FROM audio_prewarm WHERE asset_id=?')
+      .get(id.toLowerCase());
+    if (staged) return miniAudioAssetSchema.parse(JSON.parse(bodyRow.parse(staged).body));
     const value = this.raw().assets.find((asset) => asset.id === id.toLowerCase());
     if (!value) throw new LearningError('AUDIO_ASSET_NOT_FOUND', '找不到这份音频。', 404);
     return value;
@@ -212,6 +269,40 @@ export class MiniAudioStore {
       .prepare('SELECT asset_id FROM audio_current WHERE target_key=?')
       .get(targetKey);
     return row ? this.asset(z.object({ asset_id: z.string() }).parse(row).asset_id) : null;
+  }
+  prewarmedFor(identityKey: string) {
+    return this.db
+      .prepare(
+        `SELECT body FROM audio_prewarm AS p
+         WHERE identity_key=? AND NOT EXISTS
+           (SELECT 1 FROM audio_activated WHERE asset_id=p.asset_id)
+         ORDER BY rowid DESC`,
+      )
+      .all(identityKey)
+      .map((row) => miniAudioAssetSchema.parse(JSON.parse(bodyRow.parse(row).body)));
+  }
+  private setCurrent(asset: MiniAudioAsset) {
+    this.db
+      .prepare(
+        'INSERT INTO audio_current(target_key,asset_id) VALUES(?,?) ON CONFLICT(target_key) DO UPDATE SET asset_id=excluded.asset_id',
+      )
+      .run(asset.targetKey, asset.id);
+  }
+  // Cold assets stay out of the foreground snapshot and playback transaction until first use.
+  savePrewarmed(identityKey: string, raw: MiniAudioAsset) {
+    const asset = miniAudioAssetSchema.parse(raw);
+    this.transaction(() => {
+      this.db
+        .prepare('INSERT INTO audio_prewarm(asset_id,identity_key,body) VALUES(?,?,?)')
+        .run(asset.id, identityKey, JSON.stringify(asset));
+      this.setCurrent(asset);
+    });
+  }
+  private activate(id: string) {
+    if (this.committedAssets.has(id)) return true;
+    if (!this.db.prepare('SELECT 1 FROM audio_prewarm WHERE asset_id=?').get(id)) return false;
+    this.db.prepare('INSERT OR IGNORE INTO audio_activated(asset_id) VALUES(?)').run(id);
+    return true;
   }
   input(id: string): AudioGenerationInput {
     return inputSchema.parse(
@@ -242,39 +333,46 @@ export class MiniAudioStore {
     random: () => number = Math.random,
   ): { result: MiniAudioResult; dispatch: boolean } {
     const input = miniAudioRequestSchema.parse(raw);
+    if (input.operation === 'ensure' && existing) {
+      return this.transaction(() => {
+        const replay = this.replayRequest(input);
+        if (replay) return { result: replay, dispatch: false };
+        this.activate(existing.id);
+        const reference = { targetKey, jobId: null, assetId: existing.id };
+        this.remember(input.requestId, input, JSON.stringify(reference));
+        return { result: { targetKey, asset: existing, job: null, reused: true }, dispatch: false };
+      });
+    }
     return this.atomic((state) => {
       const replay = this.replayRequest(input);
       if (replay) return { result: replay, dispatch: false };
-      let job: MiniAudioJob | null = null,
-        dispatch = false;
-      if (input.operation === 'regenerate' || !existing) {
-        job = state.jobs.find((job) => job.targetKey === targetKey && busy(job)) ?? null;
-        if (job && input.operation === 'regenerate' && input.voice && job.voice !== input.voice)
-          throw new LearningError('AUDIO_BUSY', '这份音频正在生成，请完成后再更换声线。');
-        if (!job) {
-          const at = swiftTime(this.now());
-          job = miniAudioJobSchema.parse({
-            id: randomUUID(),
-            requestId: input.requestId,
-            targetKey,
-            target: input.target,
-            operation: input.operation,
-            voice: input.voice ?? pickVoice(state.jobs, targetKey, random),
-            status: 'queued',
-            progress: '等待生成…',
-            error: null,
-            assetId: null,
-            createdAt: at,
-            updatedAt: at,
-          });
-          state.jobs.push(job);
-          this.db
-            .prepare('INSERT INTO audio_inputs(id,body) VALUES(?,?)')
-            .run(job.id, JSON.stringify(inputSchema.parse(generation)));
-          dispatch = true;
-        }
+      if (existing) this.activate(existing.id);
+      let job = state.jobs.find((job) => job.targetKey === targetKey && busy(job));
+      const dispatch = !job;
+      if (job && input.operation === 'regenerate' && input.voice && job.voice !== input.voice)
+        throw new LearningError('AUDIO_BUSY', '这份音频正在生成，请完成后再更换声线。');
+      if (!job) {
+        const at = swiftTime(this.now());
+        job = miniAudioJobSchema.parse({
+          id: randomUUID(),
+          requestId: input.requestId,
+          targetKey,
+          target: input.target,
+          operation: input.operation,
+          voice: input.voice ?? pickMiniAudioVoice(random, state.jobs, targetKey),
+          status: 'queued',
+          progress: '等待生成…',
+          error: null,
+          assetId: null,
+          createdAt: at,
+          updatedAt: at,
+        });
+        state.jobs.push(job);
+        this.db
+          .prepare('INSERT INTO audio_inputs(id,body) VALUES(?,?)')
+          .run(job.id, JSON.stringify(inputSchema.parse(generation)));
       }
-      const reference = { targetKey, jobId: job?.id ?? null, assetId: existing?.id ?? null };
+      const reference = { targetKey, jobId: job.id, assetId: existing?.id ?? null };
       this.remember(input.requestId, input, JSON.stringify(reference));
       return { result: { targetKey, asset: existing, job, reused: !dispatch }, dispatch };
     });
@@ -301,13 +399,12 @@ export class MiniAudioStore {
       const job = state.jobs.find((job) => job.id === id);
       if (!job) throw new LearningError('AUDIO_JOB_NOT_FOUND', '找不到这项音频任务。', 404);
       if (job.status === 'completed') return job;
-      state.assets.push(asset);
-      this.db
-        .prepare(
-          'INSERT INTO audio_current(target_key,asset_id) VALUES(?,?) ON CONFLICT(target_key) DO UPDATE SET asset_id=excluded.asset_id',
-        )
-        .run(job.targetKey, asset.id);
+      if (job.targetKey !== asset.targetKey)
+        throw new LearningError('AUDIO_TARGET_CHANGED', '音频目标与生成任务不匹配。');
+      if (!this.activate(asset.id)) state.assets.push(asset);
+      this.setCurrent(asset);
       job.assetId = asset.id;
+      job.voice = asset.voice;
       job.status = 'completed';
       job.progress = '音频已就绪';
       job.error = null;
@@ -375,6 +472,7 @@ export class MiniAudioStore {
       const value = pendingSchema.parse(JSON.parse(row.body));
       const previous = state.playbacks.find((item) => item.id === value.receipt.id);
       if (previous) return previous;
+      this.activate(value.receipt.assetId);
       value.receipt.learningRevision = revision;
       if (value.observedAt !== undefined) {
         value.receipt.startedAt = value.observedAt;
