@@ -79,7 +79,7 @@ for (const reason of ['budget', 'manual'] as const) {
         JSON.stringify(raw.prepare('SELECT body FROM mini_state').get()).includes('minutes'),
         false,
       );
-      assert.equal(raw.prepare('PRAGMA user_version').get()?.user_version, 13);
+      assert.equal(raw.prepare('PRAGMA user_version').get()?.user_version, 14);
       raw.close();
       store.close();
       store = new MiniStore(file, { now: () => start, timezone });

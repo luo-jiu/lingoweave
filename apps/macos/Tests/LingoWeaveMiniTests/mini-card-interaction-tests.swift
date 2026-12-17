@@ -386,20 +386,30 @@ struct MiniCardInteractionTests {
             precondition(spellingFrame(in: spellingWindow) == initialFrame,
                          "Replacing the reference spelling with Next after correction must preserve the input position")
             precondition(spelling.session.advanceSpelling())
-            var attempts = 0
-            while spelling.session.spellingSkips?.isEmpty != false {
-                attempts += 1
-                precondition(attempts < 12)
-                guard let word = spelling.session.currentWord else { preconditionFailure("Missing repeat word") }
-                precondition(spelling.session.submitSpelling("incorrect"))
-                if spelling.session.spellingState == .correcting {
-                    precondition(spelling.session.submitSpelling(word.spelling))
-                    precondition(spelling.session.advanceSpelling())
-                }
-            }
+            precondition(spelling.session.submitSpelling("book") && spelling.session.advanceSpelling())
             pump()
-            precondition(spelling.session.phase == .spelling && spellingFrame(in: spellingWindow) == initialFrame,
-                         "The deferred-word notice must use reserved space while spelling continues")
+            for round in 2...5 {
+                precondition(spelling.session.currentWord?.spelling == "bag" && spelling.session.currentSpellingRound == round)
+                precondition(editor.string.isEmpty && spellingFeedbackPixels(in: spellingWindow) == emptyFeedback,
+                             "The same word in another round starts with a clean field and no reference")
+                precondition(coordinator.control(field, textView: editor, doCommandBy: returnKey))
+                pump()
+                precondition(spelling.session.spellingState == .correcting && !spelling.session.advanceSpelling(),
+                             "Blank submissions always require a correction")
+                precondition(field.currentEditor() === editor && spellingFeedbackPixels(in: spellingWindow) != emptyFeedback)
+                editor.insertText("bag", replacementRange: NSRange(location: 0, length: 0))
+                pump()
+                precondition(spellingFeedbackPixels(in: spellingWindow) == emptyFeedback)
+                precondition(coordinator.control(field, textView: editor, doCommandBy: returnKey))
+                pump()
+                precondition(spelling.session.spellingState == .readyToAdvance)
+                precondition(coordinator.control(field, textView: editor, doCommandBy: returnKey))
+                pump()
+            }
+            precondition(spelling.session.currentSpellingRound == 6 && spelling.session.spellingSkips?.isEmpty == true
+                         && spellingFrame(in: spellingWindow) == initialFrame)
+            precondition(spelling.session.submitSpelling("bag") && spelling.session.advanceSpelling())
+            precondition(spelling.session.phase == .finished)
             spellingWindow.orderOut(nil)
         }
         testWindowCardWhileSaving()

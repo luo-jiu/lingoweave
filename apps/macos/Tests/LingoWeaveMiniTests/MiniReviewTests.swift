@@ -14,8 +14,9 @@ struct MiniReviewTests {
         tests.testEmptyAndRepeatedDeckEntries()
         tests.testJudgmentProgressKeepsDeckOrderAndDistinguishesCappedWords()
         tests.testSpellingProgressKeepsCorrectionsPendingUntilLaterFirstSuccess()
-        tests.testErrorRetriesKeepFirstCorrectWordsOutAndCapAtFive()
-        print("8 review behavior tests passed.")
+        tests.testErrorRetriesKeepFirstCorrectWordsOutUntilTheLastWordPasses()
+        try tests.testReactivatedLegacySkipCanPass()
+        print("9 review behavior tests passed.")
     }
 
     private func expect(_ condition: Bool, file: StaticString = #file, line: UInt = #line) {
@@ -192,26 +193,51 @@ struct MiniReviewTests {
         expect(session.progressDots.map(\.state) == [.passed, .passed, .passed])
     }
 
-    private func testErrorRetriesKeepFirstCorrectWordsOutAndCapAtFive() {
+    private func testErrorRetriesKeepFirstCorrectWordsOutUntilTheLastWordPasses() {
         var session = MiniReviewSession(words: [apple, book], startingWithSpelling: true)
         expect(session.submitSpelling("apple"))
         expect(session.currentWord == apple && session.spellingState == .readyToAdvance)
         expect(session.advanceSpelling() && session.currentWord == book)
-        for round in 1...5 {
+        for round in 1...6 {
             expect(session.currentWord == book && session.currentSpellingRound == round)
-            expect(session.submitSpelling("miss-\(round)"))
-            if round < 5 {
-                expect(session.spellingState == .correcting && !session.advanceSpelling())
-                expect(session.submitSpelling("book") && session.spellingState == .readyToAdvance)
-                expect(session.advanceSpelling())
+            expect(session.submitSpelling(round == 5 ? "" : "miss-\(round)"))
+            expect(session.spellingState == .correcting && !session.advanceSpelling())
+            expect(session.submitSpelling("book") && session.spellingState == .readyToAdvance)
+            expect(session.advanceSpelling())
+            expect(session.spellingDraft.isEmpty && session.lastSpellingAttempt == nil)
+        }
+        expect(session.currentSpellingRound == 7 && session.submitSpelling("book") && session.advanceSpelling())
+        expect(session.phase == .finished && session.currentWord == nil)
+        expect(session.spellingSkips?.isEmpty == true)
+        expect(session.spellingAttempts.filter { $0.word == apple }.count == 1)
+        expect(session.spellingAttempts.filter { $0.word == book && $0.kind == .first }.count == 7)
+        expect(session.spellingAttempts.filter { $0.word == book && $0.kind == .correction }.count == 6)
+        expect(session.progressDots.map(\.state) == [.passed, .passed])
+    }
+
+    private func testReactivatedLegacySkipCanPass() throws {
+        var session = MiniReviewSession(windowWords: [apple, book], seed: UUID())
+        for _ in 1...2 {
+            for word in [book, apple] {
+                expect(session.submitSpelling("miss"))
+                expect(session.submitSpelling(word.spelling) && session.advanceSpelling())
             }
         }
-        expect(session.phase == .finished && session.currentWord == nil)
-        expect(session.spellingSkips?.map(\.word) == [book])
-        expect(session.spellingAttempts.filter { $0.word == apple }.count == 1)
-        expect(session.spellingAttempts.filter { $0.word == book && $0.kind == .first }.count == 5)
-        expect(session.spellingAttempts.filter { $0.word == book && $0.kind == .correction }.count == 4)
-        expect(session.progressDots.map(\.state) == [.passed, .capped])
+        let at = Date(timeIntervalSinceReferenceDate: 812_345_678)
+        expect(session.submitSpelling("miss", at: at) && session.currentSpellingRound == 3)
+        // The service preserves the original skip event when reopening a pending legacy prompt.
+        let skip = MiniReviewSession.SpellingSkip(word: book, round: 3, at: at)
+        guard var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any]
+        else { preconditionFailure("Invalid spelling fixture") }
+        object["spellingSkips"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode([skip]))
+        session = try JSONDecoder().decode(MiniReviewSession.self, from: JSONSerialization.data(withJSONObject: object))
+        expect(!session.advanceSpelling())
+        expect(session.submitSpelling("book") && session.advanceSpelling())
+        expect(session.progressDots.map(\.state) == [.repeatNext, .current])
+        expect(session.submitSpelling("apple") && session.advanceSpelling())
+        expect(session.submitSpelling("book") && session.advanceSpelling())
+        expect(session.phase == .finished && session.progressDots.map(\.state) == [.passed, .passed])
+        expect(session.spellingSkips == [skip])
     }
 
     private func readyForSpelling(_ words: [MiniWord]) -> MiniReviewSession {

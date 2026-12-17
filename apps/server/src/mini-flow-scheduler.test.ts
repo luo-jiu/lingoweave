@@ -11,11 +11,18 @@ import {
   applyFlowAssessment,
   flowMemory,
   nextFlowDay,
+  observeMiniFlowScheduling,
   rebuildMiniFlowDueSchedules,
   recordFlowSchedule,
   validateMiniFlowScheduling,
 } from './mini-flow-scheduler.js';
-import { localDay, outstandingReviews, swiftTime } from './mini-study.js';
+import {
+  applyMiniAction,
+  localDay,
+  outstandingReviews,
+  swiftTime,
+  validateMiniFacts,
+} from './mini-study.js';
 
 const word: MiniWord = { spelling: 'bag', meaning: '包', phonetic: '' };
 const at = swiftTime(new Date('2026-11-17T02:00:00Z'));
@@ -129,6 +136,87 @@ test('new completion schedules tomorrow while assessment is missing; positive as
   assert.equal(flowMemory(snapshot, word)?.dueAt, due);
   assert.equal(flowMemory(snapshot, word)?.meaning?.reps, 1);
   validateMiniFlowScheduling(miniSnapshotSchema.parse(JSON.parse(JSON.stringify(snapshot))));
+});
+test('later spelling practice preserves the same new-word and review schedules as four missed rounds', () => {
+  const groupId = randomUUID();
+  function practice(misses: number) {
+    const snapshot = state();
+    for (const session of ['learning', 'review'] as const) {
+      const start = session === 'learning' ? at : at + 86400;
+      applyMiniAction(
+        snapshot,
+        {
+          type: 'begin',
+          target: 'daily',
+          deck: [word],
+          timezone,
+          flowVersion: 'sliding-window-v2',
+        },
+        start,
+        timezone,
+        {
+          limits: { wordLimit: 1, newWordLimit: 1 },
+          writingRequired: session === 'learning',
+          flow: { dailyNewGoal: 1, groupSize: 1 },
+        },
+      );
+      const day = snapshot.ledger.days.at(-1);
+      assert.ok(day?.flow);
+      const ctx = { target: 'daily' as const, dayId: day.id };
+      const prompt = { ...ctx, session, word };
+      let clock = start;
+      const act = (action: Parameters<typeof applyMiniAction>[1]) =>
+        applyMiniAction(snapshot, action, ++clock, timezone);
+      if (session === 'learning') {
+        day.flow.groupId = groupId;
+        assert.ok(day.flow.window.visit);
+        act({
+          ...ctx,
+          type: 'add_sentences',
+          sentences: [{ word, english: 'My bag.', chinese: '我的包。' }],
+        });
+        act({ ...ctx, session, word, type: 'window_familiar', visitId: day.flow.window.visit.id });
+      } else {
+        act({ ...prompt, type: 'choose_judgment', judgment: 'clear' });
+        act({ ...prompt, type: 'advance_judgment', markWrong: false });
+        clock += 300; // The review's first answer qualifies for an independent rating.
+      }
+      const submit = (answer: string) =>
+        act({
+          ...prompt,
+          type: 'submit_spelling',
+          answer,
+          advanceOnCorrect: false,
+          advanceAfterCorrect: true,
+        });
+      for (let round = 1; round <= misses; round++) {
+        submit('bad');
+        submit('ba');
+        submit(word.spelling);
+      }
+      submit(word.spelling);
+      assert.equal(day[session]?.spellingAttempts.length, misses * 3 + 1);
+      clock = start + 600;
+      if (session === 'learning') act({ ...ctx, type: 'skip_group_translation', groupId });
+      else act({ ...ctx, type: 'complete_review' });
+      observeMiniFlowScheduling(snapshot, clock);
+    }
+    validateMiniFacts(snapshot);
+    validateMiniFlowScheduling(snapshot);
+    return { events: snapshot.scheduling.flow.events, card: flowMemory(snapshot, word) };
+  }
+  const two = practice(2);
+  assert.equal(two.events[0]?.reviewCeilingDays, 2);
+  assert.equal(two.events[2]?.reviewCeilingDays, 2);
+  const four = practice(4);
+  assert.equal(four.events.length, 3);
+  assert.equal(four.events[0]?.reviewCeilingDays, 1);
+  assert.equal(four.events[2]?.reviewCeilingDays, 1);
+  assert.equal(four.events[2]?.spelling, 'Again');
+  assert.match(four.events[2]?.reasons.join('') ?? '', /4 轮/);
+  assert.equal(four.card?.spelling?.reps, 1);
+  assert.deepEqual(practice(5), four);
+  assert.deepEqual(practice(12), four);
 });
 test('supported and uncertain translations do not create independent successful repetitions', () => {
   const snapshot = state();

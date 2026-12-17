@@ -36,20 +36,27 @@ struct MiniLessonPreparation: Equatable, Sendable {
 
     let steps: [Step]
     let groupTarget: Int?
+    let candidateCount: Int
 
-    static func audioTargets(for day: MiniDailyDay) -> [MiniAudioTarget] {
-        (day.reviewWords + day.preparationWords).map { .word($0) } + day.sentences.map { .sentence($0) }
+    static func audioTargets(for day: MiniDailyDay, includeReserves: Bool = true) -> [MiniAudioTarget] {
+        let words = (day.phase == .review ? day.reviewWords : []) +
+            (includeReserves ? day.preparationWords : day.groupPreparationWords)
+        let sentences = Dictionary(day.sentences.map { (MiniDailyWordKey($0.word), $0) }, uniquingKeysWith: { first, _ in first })
+        return words.flatMap { word -> [MiniAudioTarget] in
+            [.word(word)] + (sentences[MiniDailyWordKey(word)].map { [.sentence($0)] } ?? [])
+        }
     }
 
     init?(day: MiniDailyDay, preparingExamples: Bool, examplesFailed: Bool, examplesError: String?,
           audioItem: (MiniAudioTarget) -> MiniAudioPreparationItem) {
-        let words = day.preparationWords
+        let words = day.groupPreparationWords
         guard !words.isEmpty, day.flow == nil || day.memoryWindow?.visit != nil else { return nil }
-        groupTarget = day.flow?.groupTarget
-        let examples = Dictionary(day.sentences.map { ($0.word, $0) }, uniquingKeysWith: { first, _ in first })
+        candidateCount = words.count
+        groupTarget = day.flow.map { min($0.groupTarget, words.count) }
+        let examples = Dictionary(day.sentences.map { (MiniDailyWordKey($0.word), $0) }, uniquingKeysWith: { first, _ in first })
         let total = words.count
         let wordItems = words.map { audioItem(.word($0)) }
-        let sentenceItems = words.compactMap { word in examples[word].map { audioItem(.sentence($0)) } }
+        let sentenceItems = words.compactMap { word in examples[MiniDailyWordKey(word)].map { audioItem(.sentence($0)) } }
         func audioStep(_ id: Step.ID, _ title: String, _ assets: [MiniAudioPreparationItem]) -> Step {
             let progress = MiniAudioPreparationProgress(items: assets)
             let status: Step.Status = progress.ready == total ? .complete : progress.failed > 0 ? .failed
@@ -65,9 +72,19 @@ struct MiniLessonPreparation: Equatable, Sendable {
             audioStep(.wordAudio, "单词音频", wordItems),
             audioStep(.sentenceAudio, "例句音频", sentenceItems)
         ]
+
+        if let flow = day.flow, let visit = flow.window.visit,
+           !flow.groupWords.isEmpty || flow.window.events.last.map({ $0.confirmedAt >= flow.groupStartedAt }) == true {
+            // A newly admitted card can change the remaining plan during study.
+            // Only the card on screen needs to be ready to continue.
+            readyToStudy = audioItem(.word(visit.word)).status == .ready &&
+                examples[MiniDailyWordKey(visit.word)].map { audioItem(.sentence($0)).status == .ready } == true
+        } else {
+            readyToStudy = steps.allSatisfy { $0.status == .complete }
+        }
     }
 
-    var readyToStudy: Bool { steps.allSatisfy { $0.status == .complete } }
+    let readyToStudy: Bool
     var hasFailure: Bool { steps.contains { $0.status == .failed } }
     var isRunning: Bool { steps.contains { $0.status == .running } }
     var completedCount: Int { steps.reduce(0) { $0 + $1.completed } }

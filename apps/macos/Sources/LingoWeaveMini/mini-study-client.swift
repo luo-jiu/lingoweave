@@ -23,7 +23,33 @@ struct MiniStudySnapshot: Decodable, Sendable {
     let teaching: MiniTeachingSnapshot?
     let practice: MiniPracticeSnapshot?
     let scheduling: MiniSchedulingSnapshot?
-    fileprivate let rebaseEvidence: MiniStudyRebaseEvidence
+    private let evidence: Evidence
+
+    // Network snapshots keep the exact wire bytes. Only a conflict that could
+    // actually be rebased needs the expensive, schema-independent comparison.
+    private static let sourceDataKey = CodingUserInfoKey(rawValue: "MiniStudySnapshot.sourceData")!
+
+    static func decode(_ data: Data) throws -> Self {
+        let decoder = JSONDecoder()
+        decoder.userInfo[sourceDataKey] = data
+        return try decoder.decode(Self.self, from: data)
+    }
+
+    private enum Evidence: Sendable {
+        case source(Data)
+        case decoded(MiniStudyRebaseEvidence)
+
+        func read() throws -> MiniStudyRebaseEvidence {
+            switch self {
+            case let .source(data): return try JSONDecoder().decode(MiniStudyRebaseEvidence.self, from: data)
+            case let .decoded(value): return value
+            }
+        }
+    }
+
+    fileprivate func onlyExtendsMaterials(from previous: Self) -> Bool {
+        (try? evidence.read().onlyExtendsMaterials(from: previous.evidence.read())) == true
+    }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, revision, imported, ledger, reviewRecord, reviewHistory, planning, planContext, teaching, practice, scheduling
@@ -42,7 +68,14 @@ struct MiniStudySnapshot: Decodable, Sendable {
         teaching = try values.decodeIfPresent(MiniTeachingSnapshot.self, forKey: .teaching)
         practice = try values.decodeIfPresent(MiniPracticeSnapshot.self, forKey: .practice)
         scheduling = try values.decodeIfPresent(MiniSchedulingSnapshot.self, forKey: .scheduling)
-        rebaseEvidence = try MiniStudyRebaseEvidence(from: decoder)
+        guard Set(ledger.days.map(\.id)).count == ledger.days.count else {
+            throw DecodingError.dataCorruptedError(forKey: .ledger, in: values, debugDescription: "Duplicate study day")
+        }
+        if let data = decoder.userInfo[Self.sourceDataKey] as? Data {
+            evidence = .source(data)
+        } else {
+            evidence = .decoded(try MiniStudyRebaseEvidence(from: decoder))
+        }
     }
 }
 
@@ -445,7 +478,7 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
             guard session.phase == .spelling, [.awaitingFirst, .correcting].contains(session.spellingState),
                   let answer = action.answer, answer != session.lastSpellingAttempt?.answer else { return nil }
         case .advanceSpelling:
-            guard session.phase == .spelling, [.readyToAdvance, .skipped].contains(session.spellingState) else { return nil }
+            guard session.phase == .spelling, session.spellingState == .readyToAdvance else { return nil }
         default: return nil
         }
         self.action = action
@@ -576,7 +609,7 @@ struct MiniReviewInput: Codable, Sendable, Identifiable {
             return session.chooseJudgment(judgment, at: occurredAt)
         case .submitSpelling:
             guard let answer = action.answer else { return false }
-            guard session.submitSpelling(answer, at: occurredAt, advanceLegacySkip: false) else { return false }
+            guard session.submitSpelling(answer, at: occurredAt) else { return false }
             if action.advanceAfterCorrect == true, session.spellingState == .readyToAdvance,
                seed != nil || session.hasKnownNextSpelling {
                 return session.advanceSpelling(seed: seed)
@@ -807,15 +840,15 @@ struct MiniStudyClient: Sendable {
         guard command.occurredAt != nil, command.expectedRevision == before.revision,
               before.schemaVersion == after.schemaVersion, before.imported, after.imported,
               after.revision > before.revision,
-              after.rebaseEvidence.onlyExtendsMaterials(from: before.rebaseEvidence),
               command.action.word != nil || command.action.type == .submitTranslation || command.action.type == .advanceTranslation else { return false }
         let action = command.action
         let word = action.word
-        if action.type == .recordCardView { return true }
         switch action.type {
-        case .chooseJudgment, .advanceJudgment, .submitSpelling, .advanceSpelling, .submitTranslation, .advanceTranslation, .markStudied, .memoryAdvance, .memoryReveal, .memoryDraft, .windowChoose, .windowCorrect, .windowAdvance, .windowFamiliar, .windowDraft: break
+        case .recordCardView, .chooseJudgment, .advanceJudgment, .submitSpelling, .advanceSpelling, .submitTranslation, .advanceTranslation, .markStudied, .memoryAdvance, .memoryReveal, .memoryDraft, .windowChoose, .windowCorrect, .windowAdvance, .windowFamiliar, .windowDraft: break
         default: return false
         }
+        guard after.onlyExtendsMaterials(from: before) else { return false }
+        if action.type == .recordCardView { return true }
         let session: MiniReviewSession?
         switch action.target {
         case .daily:
@@ -857,7 +890,7 @@ struct MiniStudyClient: Sendable {
         case .chooseJudgment: return session.phase == .judgment && session.currentJudgment == nil && action.judgment != nil
         case .advanceJudgment: return session.phase == .judgment && session.currentJudgment != nil
         case .advanceSpelling:
-            return session.phase == .spelling && (session.spellingState == .readyToAdvance || session.spellingState == .skipped)
+            return session.phase == .spelling && session.spellingState == .readyToAdvance
         case .submitSpelling:
             guard let answer = action.answer else { return false }
             return session.phase == .spelling
@@ -972,7 +1005,7 @@ struct MiniStudyClient: Sendable {
     private var draftsFile: URL { legacyDirectory.appending(path: "service-client/drafts.json") }
 
     private func request(path: String, body: Data?) async throws -> MiniStudySnapshot {
-        let snapshot: MiniStudySnapshot = try await serviceRequest(path: path, body: body)
+        let snapshot = try MiniStudySnapshot.decode(await serviceData(path: path, body: body))
         guard snapshot.schemaVersion == 1 else { throw MiniStudyClientError.invalidResponse }
         return snapshot
     }

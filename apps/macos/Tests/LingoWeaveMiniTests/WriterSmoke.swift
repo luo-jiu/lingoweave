@@ -58,20 +58,26 @@ struct WriterSmoke {
             let word = record.session.currentWord!
             var action = MiniStudyAction(type: .submitSpelling, target: .review, recordId: record.id, word: word)
             action.answer = "fixture-mistake"
-            writer.enqueue(MiniReviewInput(action: action, session: record.session)!)
-            _ = Task {
-                var pause = MiniStudyAction(type: .pause, target: .review, recordId: record.id)
-                pause.paused = true
-                _ = try await writer.perform(pause, occurredAt: .now)
-            }
+            // Simulate an unwritable journal. A stage must never claim local
+            // durability until every preceding answer has actually been stored.
+            let files = FileManager.default
             let directory = study.recoveryDirectory.appending(path: "card-inputs-v1")
+            let held = study.recoveryDirectory.appending(path: "held-journal")
+            try files.moveItem(at: directory, to: held)
+            writer.enqueue(MiniReviewInput(action: action, session: record.session)!)
+            var pause = MiniStudyAction(type: .pause, target: .review, recordId: record.id)
+            pause.paused = true
+            precondition(writer.observe(pause, occurredAt: .now) != nil)
+            let failed = await writer.flushToDisk()
+            precondition(!failed)
+            try files.moveItem(at: held, to: directory)
             let deadline = ContinuousClock.now + .seconds(2)
             while ContinuousClock.now < deadline {
                 let durable = await writer.flushToDisk()
                 let count = try FileManager.default.contentsOfDirectory(atPath: directory.path)
                     .filter { $0.hasSuffix(".json") }.count
                 if durable, count == 2 {
-                    print("Retained the answer and following pause while the HTTP writer was blocked.")
+                    print("Recovered the local answer and pause after a disk failure, while the HTTP writer remained blocked.")
                     // Simulate process exit while the HTTP outcome is still unknown.
                     exit(0)
                 }
@@ -157,13 +163,16 @@ struct WriterSmoke {
         begin.timezone = "Asia/Shanghai"
         let started = try await writer.perform(begin, occurredAt: .now)
         let dayId = started.planning.activeDayId!
-        var prepare = MiniStudyAction(type: .addSentences, target: .daily, dayId: dayId)
-        prepare.sentences = deck.map { .init(word: $0, english: "Look at the \($0.spelling).", chinese: "看这里。") }
-        _ = try await writer.perform(prepare, occurredAt: .now)
         func day() -> MiniDailyDay { writer.snapshot!.ledger.days.first { $0.id == dayId }! }
 
         enum Transition: CaseIterable { case automaticSkip, manualSkip, enterTranslation }
         for transition in Transition.allCases {
+            let missing = day().wordsToPrepare
+            if !missing.isEmpty {
+                var prepare = MiniStudyAction(type: .addSentences, target: .daily, dayId: dayId)
+                prepare.sentences = missing.map { .init(word: $0, english: "Look at the \($0.spelling).", chinese: "看这里。") }
+                _ = try await writer.perform(prepare, occurredAt: .now)
+            }
             let group = day().flow!.groupId
             let visit = day().memoryWindow!.visit!
             let familiar = MiniStudyAction.window(.windowFamiliar, dayId: dayId, session: .learning, visit: visit, draft: "")
@@ -174,8 +183,23 @@ struct WriterSmoke {
             var answer = MiniStudyAction(type: .submitSpelling, target: .daily, dayId: dayId, session: .learning, word: word)
             answer.answer = word.spelling
             answer.advanceAfterCorrect = true
-            writer.enqueue(MiniReviewInput(action: answer, session: session)!)
-            if transition != .automaticSkip {
+            let finalInput = MiniReviewInput(action: answer, session: session)!
+            if transition == .automaticSkip {
+                let source = MiniApplicationSupport.directory.appending(path: "service/data/mini.sqlite")
+                var database: OpaquePointer?
+                precondition(sqlite3_open(source.path, &database) == SQLITE_OK)
+                defer { sqlite3_close(database) }
+                precondition(sqlite3_exec(database, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+                let started = ContinuousClock.now
+                writer.enqueue(finalInput)
+                let durable = await writer.flushToDisk()
+                let elapsed = started.duration(to: .now)
+                precondition(durable && writer.pending.contains { $0.id == finalInput.id })
+                precondition(day().flow?.groupId == group && day().learning?.phase == .spelling)
+                precondition(sqlite3_exec(database, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+                print("Final spelling reached its local save boundary in \(elapsed) with SQLite locked.")
+            } else {
+                writer.enqueue(finalInput)
                 // A background write invalidates the revision used by the stage
                 // request without changing the completed spelling group.
                 try await writer.whenSettled()

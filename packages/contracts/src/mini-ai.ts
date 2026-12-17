@@ -26,10 +26,10 @@ export const miniAiStartSchema = z
   })
   .strict()
   .superRefine((input, ctx) => {
-    if (input.groupId && input.kind !== 'writing')
+    if (input.groupId && input.kind !== 'writing' && input.kind !== 'prepare')
       ctx.addIssue({
         code: 'custom',
-        message: 'groupId is reserved for group writing preparation',
+        message: 'groupId is reserved for group lesson preparation',
       });
     if (input.kind === 'dialogue') {
       if (

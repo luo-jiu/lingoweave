@@ -48,7 +48,7 @@ struct MiniDailyStudyTests {
                                    groupSize: 5, candidates: words, candidateIndex: 5, window: window, groupId: UUID(),
                                    groupIndex: 1, groupStartedAt: at, groupTarget: 5, groupWords: [], translationWords: [],
                                    groups: [], completed: [], goalReached: false)
-        expect(day.addSentences(words.map(example)), "Seed the same prepared pool as the service trace")
+        expect(day.addSentences(day.wordsToPrepare.map(example)), "Prepare the planned words for the existing window")
         func current() -> MiniMemoryWindow.Visit { guard let visit = day.memoryWindow?.visit else { preconditionFailure() }; return visit }
         for word in words.prefix(4) {
             let id = UUID()
@@ -73,6 +73,9 @@ struct MiniDailyStudyTests {
         let seed = UUID(uuidString: "12345678-9abc-4def-8000-000000000001")!
         for index in 4..<9 {
             expect(current().word == words[index], "Each new spare is selected immediately")
+            if !day.wordsToPrepare.isEmpty {
+                expect(day.addSentences(day.wordsToPrepare.map(example)), "An upgraded in-progress window can request a newly reached word")
+            }
             expect(day.advanceWindow(visitId: current().id, nextId: index == 8 ? seed : UUID(), remembered: nil, markWrong: false,
                                      familiar: true, draft: nil, at: at), "Familiar skips memory only")
         }

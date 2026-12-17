@@ -224,8 +224,7 @@ function runner(specification) {
       const target = current.queue[0];
       assert.ok(target);
       const ctx = { ...context(), session, word: target };
-      if (current.spellingState === 'readyToAdvance' || current.spellingState === 'skipped')
-        action({ ...ctx, type: 'advance_spelling' });
+      if (current.spellingState === 'readyToAdvance') action({ ...ctx, type: 'advance_spelling' });
       else {
         const firsts = current.spellingAttempts.filter(
           (item) => item.word.spelling === target.spelling && item.kind === 'first',

@@ -127,7 +127,7 @@ class NativeTestRuntime {
       assert.ok(context.day, 'A teaching task must reference a real saved group.');
       const dayId = context.day.id;
       if (kind === 'prepare') {
-        const words = context.day.learningWords.filter(
+        const words = context.day.preparationWords.filter(
           (word) =>
             !context.day.sentences.some((sentence) => sentence.word.spelling === word.spelling),
         );

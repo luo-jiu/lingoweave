@@ -9,7 +9,7 @@ import {
   miniAudioTargetSchema,
   miniAudioRequestSchema,
 } from '@lingoweave/contracts';
-import { miniAiActionOptions } from './mini-ai-policy.js';
+import { miniAiActionOptions, miniAiTools } from './mini-ai-policy.js';
 const env = z
   .object({
     LINGOWEAVE_MINI_AI_URL: z.url(),
@@ -18,6 +18,7 @@ const env = z
     LINGOWEAVE_MINI_AI_AUDIO: z.enum(['0', '1']).default('0'),
   })
   .parse(process.env);
+const enabled = miniAiTools(env.LINGOWEAVE_MINI_AI_KIND, env.LINGOWEAVE_MINI_AI_AUDIO === '1');
 const url = new URL(env.LINGOWEAVE_MINI_AI_URL);
 if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1')
   throw new Error('Only the local mini service is supported.');
@@ -25,7 +26,9 @@ const server = new McpServer(
   { name: 'lingoweave-mini', version: '0.1.0' },
   {
     instructions:
-      'Read current context and its allowedActions before writing. Only a saved receipt confirms a change. The learner owns answers and self-assessments.',
+      env.LINGOWEAVE_MINI_AI_KIND === 'prepare'
+        ? 'The prompt contains the whole lesson assignment and revision. Commit the complete set of requested examples in one call.'
+        : 'Read current context and its allowedActions before writing. Only a saved receipt confirms a change. The learner owns answers and self-assessments.',
   },
 );
 async function call(action: string, input?: unknown) {
@@ -55,17 +58,18 @@ async function call(action: string, input?: unknown) {
     };
   }
 }
-server.registerTool(
-  'learning_get_context',
-  {
-    description:
-      'Read the assigned mini task, true plan, activity summary, existing focus and memory, saved conversation and allowed write actions. Read this first; use its revision for commits.',
-    inputSchema: {},
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  () => call('context'),
-);
-if (env.LINGOWEAVE_MINI_AI_KIND !== 'dialogue') {
+if (enabled.includes('learning_get_context'))
+  server.registerTool(
+    'learning_get_context',
+    {
+      description:
+        'Read the assigned mini task, true plan, activity summary, existing focus and memory, saved conversation and allowed write actions. Read this first; use its revision for commits.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    () => call('context'),
+  );
+if (enabled.includes('learning_get_history')) {
   server.registerTool(
     'learning_get_history',
     {
@@ -86,11 +90,15 @@ if (env.LINGOWEAVE_MINI_AI_KIND !== 'dialogue') {
     },
     (input) => call('word', input),
   );
+}
+if (enabled.includes('learning_commit')) {
   server.registerTool(
     'learning_commit',
     {
       description:
-        'Commit only an action in the current context allowedActions. Never submit user answers, self-ratings, mastery or scheduling. Use a UUID requestId and the context revision. Keep identical request identity/content on uncertain retries; re-read context after revision conflicts. Memory must cite sourceMessageId from the saved user message.',
+        env.LINGOWEAVE_MINI_AI_KIND === 'prepare'
+          ? 'Save all assigned bilingual examples in one atomic add_sentences call. Use the supplied requestId, revision, dayId and word objects.'
+          : 'Commit only an action in the current context allowedActions. Never submit user answers, self-ratings, mastery or scheduling. Use a UUID requestId and the context revision. Keep identical request identity/content on uncertain retries; re-read context after revision conflicts. Memory must cite sourceMessageId from the saved user message.',
       inputSchema: miniCommandSchema.extend({
         action: z.union(miniAiActionOptions(env.LINGOWEAVE_MINI_AI_KIND)),
       }).shape,
@@ -104,7 +112,7 @@ if (env.LINGOWEAVE_MINI_AI_KIND !== 'dialogue') {
     (input) => call('commit', input),
   );
 }
-if (env.LINGOWEAVE_MINI_AI_KIND === 'advisor' && env.LINGOWEAVE_MINI_AI_AUDIO === '1') {
+if (enabled.includes('learning_get_audio')) {
   server.registerTool(
     'learning_get_audio',
     {

@@ -12,6 +12,9 @@ struct MiniDailyWordKey: Hashable {
 
 /// The acknowledged window and its transient presentation use the same selection rules.
 struct MiniMemoryWindow: Codable, Equatable, Sendable {
+    // A resumed window keeps its recorded size until the group ends.
+    static let defaultSize = 7
+
     struct Member: Codable, Equatable, Sendable {
         let word: MiniWord
         var stage: Int
@@ -97,13 +100,14 @@ struct MiniMemoryWindow: Codable, Equatable, Sendable {
         return event
     }
 
-    mutating func selectNext(id: UUID, preferred: MiniWord?, at: Date) {
+    mutating func selectNext(id: UUID, preferred: MiniWord?, at: Date, memberLimit: Int? = nil) {
         guard visit == nil, !members.isEmpty else { return }
-        let unseen = members.first { $0.lastVisit == nil }
-        let byAge = members.sorted { ($0.lastVisit ?? 0) < ($1.lastVisit ?? 0) }
+        let available = members.prefix(memberLimit ?? members.count)
+        let unseen = available.first { $0.lastVisit == nil }
+        let byAge = available.sorted { ($0.lastVisit ?? 0) < ($1.lastVisit ?? 0) }
         let eligible = byAge.first { member in
             guard let last = member.lastVisit else { return false }
-            let required = min(gap, members.count - 1)
+            let required = min(gap, available.count - 1)
             if required == 0 { return true }
             let key = MiniDailyWordKey(member.word)
             var others = Set<MiniDailyWordKey>()
@@ -115,7 +119,7 @@ struct MiniMemoryWindow: Codable, Equatable, Sendable {
             }
             return false
         }
-        let preferredMember = preferred.flatMap { word in members.first { MiniDailyWordKey($0.word) == MiniDailyWordKey(word) } }
+        let preferredMember = preferred.flatMap { word in available.first { MiniDailyWordKey($0.word) == MiniDailyWordKey(word) } }
         guard let selected = preferredMember ?? (forceUnseen ? unseen : nil) ?? eligible ?? unseen ?? byAge.first else { return }
         forceUnseen = selected.lastVisit != nil && unseen != nil
         visit = Visit(id: id, word: selected.word, stage: selected.stage, openedAt: at,
@@ -154,10 +158,22 @@ struct MiniLearningFlow: Codable, Equatable, Sendable {
     let groupIndex: Int
     let groupStartedAt: Date
     let groupTarget: Int
+    var groupAdmission: String? = nil
     var groupWords: [MiniWord]
     var writingDrafts: [MiniWritingPrompt]? = nil
     var translationWords: [MiniWord]
     let groups: [Group]
     let completed: [Completion]
     let goalReached: Bool
+
+    var learningWindowCapacity: Int {
+        groupAdmission == "fixed" ? min(window.size, max(0, groupTarget - groupWords.count)) : window.size
+    }
+
+    // Only predicts which screen to show. The server records completions and chooses the next group.
+    var expectsAnotherGroup: Bool {
+        let completedToday = completed.filter { $0.date == targetDate }.count
+        let hasMoreWords = !window.members.isEmpty || candidateIndex < candidates.count
+        return hasMoreWords && completedBeforeRun + completedToday + groupWords.count < dailyNewGoal
+    }
 }

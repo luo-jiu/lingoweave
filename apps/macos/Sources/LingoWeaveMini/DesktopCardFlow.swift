@@ -44,6 +44,14 @@ final class DesktopCardFlow: ObservableObject {
     var review: MiniReviewSession? { cards.record?.session }
     var dictation: MiniDictation? { cards.dictation }
 
+    func pendingSpellingGroup(confirmed: MiniDailyDay?) -> MiniLearningFlow? {
+        guard let day, day.phase == .learning, !day.paused, day.writingRequired != false,
+              day.learning?.phase == .finished, let flow = day.flow, flow.version == "sliding-window-v2",
+              confirmed?.id == day.id, confirmed?.flow?.groupId == flow.groupId,
+              confirmed?.learning?.phase != .finished else { return nil }
+        return flow
+    }
+
     func replace(day: MiniDailyDay?, review: MiniReviewRecord?, dictation: MiniDictation?, pending: [MiniReviewInput]) {
         var updated = Cards(day: day, record: review, dictation: dictation)
         for input in pending { _ = apply(input, to: &updated) }
@@ -134,11 +142,9 @@ final class DesktopCardFlow: ObservableObject {
             guard session.clearPendingJudgment() else { return false }
             next.dictation = nil
         case .submitSpelling:
-            guard let answer = action.answer, session.submitSpelling(answer, at: input.occurredAt, advanceLegacySkip: false)
-            else { return false }
-            if (session.spellingState == .readyToAdvance && (action.advanceAfterCorrect == true ||
-                (action.advanceOnCorrect == true && !session.usesWindowFlow))) ||
-                (session.spellingState == .skipped && !session.usesWindowFlow) {
+            guard let answer = action.answer, session.submitSpelling(answer, at: input.occurredAt) else { return false }
+            if session.spellingState == .readyToAdvance,
+               action.advanceAfterCorrect == true || (action.advanceOnCorrect == true && !session.usesWindowFlow) {
                 guard session.advanceSpelling(seed: input.id) else { return false }
             }
         case .advanceSpelling:

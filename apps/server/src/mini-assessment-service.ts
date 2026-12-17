@@ -31,6 +31,7 @@ const prompt =
   'Read learning_get_assessment and evaluate the assigned frozen version of the translation. Submit one learning_submit_assessment with its exact sourceId and inputHash. Judge the entire translation in source.answer for expressionGrade independently of the target-word observations. The learner will read this grade, summary, strengths, improvements and referenceTranslation together with this version of their answer. Explain the wording in beginner-friendly Chinese, offering a specific revision where helpful. If one reusable English expression from this question or feedback would help the learner, include reusablePhrase with its Chinese explanation. Keep evidence about meaning, spelling and use in the separate internal observations with evidence identifiers. Do not request learner input or change scheduling.';
 const instructions =
   translationRubric +
+  '每个词每次整组拼写只计前四轮首答，计入的错误数见 weightedFirstSpellingErrors。订正与第五轮起的答题只反映练习和曝光，不再增加成功或失败的权重。' +
   '只使用本任务冻结的原题、待评价版本的译文、学习事实和相关讨论。selfReportedFamiliar 表示学习者在完整词卡上点了「已认识」。这次自报跳过了后续两次回忆，判断该词的掌握表现须看实际拼写首答、订正和翻译原答。答后讨论不是首答；参考译法不是唯一答案。无法测到目标词时标记not_tested，目标判定存在真实歧义或缺失证据才用uncertain。近期学习、支持、eligibility=false、不能证明长期掌握都不是语义或拼写不确定，应在explanation中说明并由程序处理资格；不得因此填写uncertainties。uncertainties非空必须对应至少一个uncertain维度；如果三个维度都明确或not_tested，uncertainties必须为空。英译中没有英文产出时拼写与英文运用not_tested。保留本版译文中可明确判断的目标词拼写错误，其他词或风格问题不等于目标词遗忘。提交结构化评价，不给due、掌握或完成命令，不输出隐式推理。后台工作不向翻译页或聊天发送进度。';
 
 function failure(error: unknown) {
@@ -99,6 +100,9 @@ export class MiniAssessmentService {
     }
   }
 
+  get busy() {
+    return this.active.size > 0 || this.expressions.busy;
+  }
   setBaseUrl(url: string) {
     const parsed = new URL(url);
     if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1')

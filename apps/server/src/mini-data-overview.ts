@@ -76,7 +76,11 @@ function storageKind(path: string, directory: string, serviceLog: string): MiniD
   if (path === serviceLog) return 'serviceLog';
   const name = relative(directory, path);
   if (name.startsWith(`audio${sep}`)) return 'audioFiles';
-  if (name.startsWith(`materials${sep}`)) return 'materials';
+  if (
+    name.startsWith(`materials${sep}`) ||
+    /^mini-examples\.sqlite(?:-(?:wal|shm|journal))?$/.test(name)
+  )
+    return 'materials';
   if (name.startsWith(`vocabulary${sep}`)) return 'vocabulary';
   if (/^mini\.sqlite(?:-(?:wal|shm|journal))?$/.test(name)) return 'learning';
   if (/^mini-ai\.sqlite(?:-(?:wal|shm|journal))?$/.test(name)) return 'ai';

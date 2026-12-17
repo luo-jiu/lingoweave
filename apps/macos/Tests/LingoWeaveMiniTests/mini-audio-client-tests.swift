@@ -198,7 +198,8 @@ struct MiniAudioClientTests {
         try await tests.testLeavingDuringPreparationRetry()
         try await tests.testPreparationScopeAndReconnection()
         try await tests.testCardPlaybackEnqueuesBeforeBackgroundPreparation()
-        try tests.testWindowPreparationWaitsForTheEntirePool()
+        try tests.testExtraGroupPreparationCountsOnlyThisGroup()
+        try tests.testSlidingPreparationAndRecallAtGroupEnd()
         tests.testLegacyPreparationRequiresAllCards()
         tests.testSingletonPreparationAndWindowWithoutVisit()
         print("Mini audio visit, sequence, preparation and recovery tests passed.")
@@ -265,78 +266,141 @@ struct MiniAudioClientTests {
         player.stop()
     }
 
-    private func windowDay(_ candidates: [MiniWord], groupTarget: Int, current: MiniWord?) -> MiniDailyDay {
+    private func windowDay(_ candidates: [MiniWord], groupTarget: Int, current: MiniWord?, archived: [MiniWord] = [],
+                           size: Int = 5) -> MiniDailyDay {
         var ledger = MiniDailyLedger()
-        let members = Array(candidates.prefix(5))
+        let members = Array(candidates.dropFirst(archived.count).prefix(size))
         var day = ledger.beginOrResume(deck: members)
+        day.learning = nil
         let visit = current.map {
             MiniMemoryWindow.Visit(id: UUID(), word: $0, stage: 0, openedAt: day.startedAt,
                                    initial: nil, selectedAt: nil, revealedAt: nil, correctedAt: nil, draft: "")
         }
-        let window = MiniMemoryWindow(version: "interleaved-v2", size: 5, gap: 3,
+        let window = MiniMemoryWindow(version: "interleaved-v2", size: size, gap: 3,
                                       members: members.map { .init(word: $0, stage: 0, admittedAt: day.startedAt, lastVisit: nil) },
                                       visit: visit, events: [], sequence: 0, forceUnseen: false)
         day.flow = MiniLearningFlow(version: "sliding-window-v2", targetDate: day.id, dailyNewGoal: groupTarget,
                                     completedBeforeRun: 0, groupSize: groupTarget, candidates: candidates,
-                                    candidateIndex: members.count, window: window, groupId: UUID(), groupIndex: 1,
+                                    candidateIndex: archived.count + members.count, window: window, groupId: UUID(), groupIndex: archived.isEmpty ? 1 : 2,
                                     groupStartedAt: day.startedAt, groupTarget: groupTarget, groupWords: [],
-                                    translationWords: [], groups: [], completed: [], goalReached: false)
+                                    translationWords: [], groups: archived.isEmpty ? [] : [
+                                        .init(id: UUID(), index: 1, words: archived, startedAt: day.startedAt, finishedAt: day.startedAt,
+                                              spelling: MiniReviewSession(windowWords: archived, seed: UUID()), translationAttemptIds: [])
+                                    ], completed: [], goalReached: false)
         return day
     }
 
-    private func testWindowPreparationWaitsForTheEntirePool() throws {
-        let pool = Array(MiniWord.starter.prefix(8))
-        let current = pool[1], reserve = pool[7], review = MiniWord.starter[8]
-        let currentSentence = MiniStudySentence(word: current, english: "I have a book.", chinese: "我有一本书。")
-        let reserveSentence = MiniStudySentence(word: reserve, english: "Open the door.", chinese: "打开门。")
-        let reviewSentence = MiniStudySentence(word: review, english: "Take a chair.", chinese: "搬把椅子。")
-        let day = windowDay(pool, groupTarget: 3, current: current)
-        // A service snapshot may already contain sentences inherited from review.
+    private func testExtraGroupPreparationCountsOnlyThisGroup() throws {
+        let candidates = (1...35).map { MiniWord(spelling: "term\($0)", meaning: "义\($0)") }
+        let previous = Array(candidates.prefix(10))
+        let selected = Array(candidates[10..<30])
+        var day = windowDay(candidates, groupTarget: 20, current: selected[0], archived: previous)
+        func example(_ word: MiniWord) -> MiniStudySentence {
+            MiniStudySentence(word: word, english: "I know \(word.spelling).", chinese: "我知道这个词。")
+        }
         let encoder = JSONEncoder()
         guard var snapshot = try JSONSerialization.jsonObject(with: encoder.encode(day)) as? [String: Any] else {
-            preconditionFailure("Expected an encoded daily snapshot")
+            preconditionFailure("Expected a saved study day")
         }
-        snapshot["reviewWords"] = try JSONSerialization.jsonObject(with: encoder.encode([review]))
-        snapshot["sentences"] = try JSONSerialization.jsonObject(with: encoder.encode([reviewSentence, reserveSentence]))
-        var stored = try JSONDecoder().decode(MiniDailyDay.self, from: JSONSerialization.data(withJSONObject: snapshot))
-        var states: [String: MiniAudioPreparationStatus] = [
-            MiniAudioTarget.word(current).requestKey: .ready,
-            MiniAudioTarget.word(pool[0]).requestKey: .ready,
-            MiniAudioTarget.word(reserve).requestKey: .running,
-            MiniAudioTarget.sentence(reserveSentence).requestKey: .failed,
-        ]
-        func preparation() -> MiniLessonPreparation {
-            guard let result = MiniLessonPreparation(day: stored, preparingExamples: true, examplesFailed: false,
+        snapshot["sentences"] = try JSONSerialization.jsonObject(with: encoder.encode(previous.map(example) + selected.prefix(4).map(example)))
+        day = try JSONDecoder().decode(MiniDailyDay.self, from: JSONSerialization.data(withJSONObject: snapshot))
+        let included = Set(selected)
+        var missingAudio: MiniWord?
+        func progress() -> MiniLessonPreparation {
+            guard let result = MiniLessonPreparation(day: day, preparingExamples: true, examplesFailed: false,
                                                      examplesError: nil, audioItem: { target in
-                expect(pool.contains(target.word), "Review materials never count toward new-word preparation")
-                return .init(target: target, status: states[target.requestKey] ?? .waiting)
-            }) else { preconditionFailure("This window has a current card") }
+                .init(target: target, status: included.contains(target.word) && missingAudio != target.word ? .ready : .failed)
+            }) else { preconditionFailure("Expected an active group") }
             return result
         }
-        let partial = preparation()
-        expect(partial.groupTarget == 3 && stored.learningWords.count == 5, "The group target and admitted window differ from the eight-word pool")
-        expect(partial.steps.map(\.id) == [.words, .examples, .wordAudio, .sentenceAudio], "Preparation reports four material types")
-        expect(partial.steps.map(\.total) == [8, 8, 8, 8] && partial.steps.map(\.completed) == [8, 1, 2, 0],
-               "Each row counts real materials in the entire pool, including reserve words")
-        expect(partial.completedCount == 11 && partial.totalCount == 32, "The overall progress counts material items")
-        expect(partial.steps.map(\.status) == [.complete, .running, .running, .failed], "Examples and word audio can run in parallel")
-        expect(!partial.readyToStudy, "Partial materials cannot open the window")
-        expect(stored.addSentences([currentSentence]), "Publish the current sentence")
-        states[MiniAudioTarget.sentence(currentSentence).requestKey] = .ready
-        expect(!preparation().readyToStudy, "A ready current card must wait for reserve materials")
-        let rest = stored.wordsToPrepare.map {
-            MiniStudySentence(word: $0, english: "I know \($0.spelling).", chinese: "我知道这个词。")
+        expect(day.preparationWords == Array(candidates[10..<34]), "Existing windows retain their eligible reserves on restore")
+        day.flow?.groupAdmission = "fixed"
+        expect(day.preparationWords == selected, "Existing fixed groups retain their preparation scope of twenty")
+        expect(day.groupPreparationWords == selected, "The 20 planned words exclude completed words and reserves")
+        expect(day.wordsToPrepare == Array(selected.dropFirst(4)), "Request the sixteen missing examples together")
+        let partial = progress()
+        expect(partial.groupTarget == 20 && partial.steps.map(\.total) == [20, 20, 20, 20] &&
+               partial.steps.map(\.completed) == [20, 4, 20, 4] && partial.totalCount == 80 && partial.completedCount == 48,
+               "Only four existing examples belong to this extra group")
+        expect(!partial.readyToStudy, "Starting this group requires its selected cards")
+        expect(day.addSentences(day.wordsToPrepare.map(example)) && day.wordsToPrepare.isEmpty,
+               "One publish fills the group without launching a reserve-only example job")
+        expect(progress().readyToStudy, "Unavailable background reserves do not hold up entry")
+        let audio = MiniLessonPreparation.audioTargets(for: day, includeReserves: false)
+        expect(audio.count == 40 && Set(audio.map(\.word)) == included, "Only selected words and their sentences count")
+        let background = Set(MiniLessonPreparation.audioTargets(for: day).map(\.word))
+        expect(background == included, "Prefetch warms audio only for words that can appear in this fixed group")
+        let visit = day.memoryWindow!.visit!
+        expect(day.advanceWindow(visitId: visit.id, nextId: UUID(), remembered: nil, markWrong: false,
+                                 familiar: true, draft: nil, at: day.startedAt.addingTimeInterval(1)),
+               "A prepared card can advance while reserves are still missing")
+        missingAudio = selected[19]
+        expect(progress().readyToStudy, "During study, a prepared current card remains usable when another recording is unavailable")
+        missingAudio = day.memoryWindow?.visit?.word
+        expect(!progress().readyToStudy, "When a new card lacks its own recording the preparation gate explains the delay")
+        for _ in 1..<20 {
+            guard let next = day.memoryWindow?.visit else { preconditionFailure("Missing planned card") }
+            expect(included.contains(next.word) && day.wordsToPrepare.isEmpty, "Rapid familiar responses reuse the original twenty examples")
+            expect(day.advanceWindow(visitId: next.id, nextId: UUID(), remembered: nil, markWrong: false,
+                                     familiar: true, draft: nil, at: day.startedAt.addingTimeInterval(2)), "Advance the prepared card locally")
         }
-        expect(stored.addSentences(rest), "Publish the rest of the batch")
-        for word in pool { states[MiniAudioTarget.word(word).requestKey] = .ready }
-        for sentence in stored.sentences { states[MiniAudioTarget.sentence(sentence).requestKey] = .ready }
-        states[MiniAudioTarget.word(reserve).requestKey] = .failed
-        expect(!preparation().readyToStudy && preparation().completedCount == 31, "One failed reserve recording blocks entry")
-        states[MiniAudioTarget.word(reserve).requestKey] = .queued
-        expect(!preparation().readyToStudy, "A queued retry is not a playable recording")
-        states[MiniAudioTarget.word(reserve).requestKey] = .ready
-        expect(preparation().readyToStudy && preparation().completedCount == 32, "The last accepted recording opens the batch")
-        expect(stored.memoryWindow?.visit?.id == day.memoryWindow?.visit?.id, "Preparation keeps the learner's place")
+        expect(day.learning?.phase == .spelling && Set(day.flow!.groupWords) == included && day.flow?.candidateIndex == 30,
+               "The original twenty words enter spelling before the next candidate is admitted")
+    }
+
+    private func testSlidingPreparationAndRecallAtGroupEnd() throws {
+        let words = (1...17).map { MiniWord(spelling: "term\($0)", meaning: "义\($0)") }
+        let candidates = Array(words.prefix(16))
+        var day = windowDay(words, groupTarget: 10, current: words.first, size: 7)
+        day.flow?.groupAdmission = "sliding"
+        expect(day.wordsToPrepare == candidates, "The ten-word goal prepares six more possible visits in the same batch")
+        expect(day.addSentences(candidates.map { .init(word: $0, english: "Look at \($0.spelling).", chinese: "看这里。") }),
+               "All eligible examples can bind before the first visit")
+        let targets = MiniLessonPreparation.audioTargets(for: day, includeReserves: false)
+        expect(targets.count == 32 && Set(targets.map(\.word)) == Set(candidates),
+               "All sixteen word and example clips must be requested without waiting for a new card")
+        let preparing = MiniLessonPreparation(day: day, preparingExamples: false, examplesFailed: false, examplesError: nil) {
+            .init(target: $0, status: $0 == .word(words[15]) ? .waiting : .ready)
+        }
+        expect(preparing?.groupTarget == 10 && preparing?.candidateCount == 16 && preparing?.readyToStudy == false
+               && preparing?.steps.map(\.completed) == [16, 16, 15, 16],
+               "Preparation reports the goal separately and waits for even the last eligible recording")
+
+        day.writingMode = "prepared"
+        let at = day.startedAt
+        day.flow?.writingDrafts = candidates.map {
+            .init(id: UUID(), sentence: .init(word: $0, english: "I like \($0.spelling).", chinese: "我喜欢它。"),
+                  direction: .englishToChinese, focusIds: [], createdAt: at)
+        }
+        for word in words.prefix(9) {
+            guard let visit = day.memoryWindow?.visit else { preconditionFailure("Missing familiar card") }
+            expect(visit.word == word, "A rapid familiar mark cannot skip the older six cards")
+            expect(day.advanceWindow(visitId: visit.id, nextId: UUID(), remembered: nil, markWrong: false,
+                                     familiar: true, draft: nil, at: day.startedAt), "Familiar mark advances immediately")
+        }
+        expect(day.flow?.groupWords.count == 9 && day.memoryWindow?.members.map(\.word) == Array(words[9..<16]),
+               "One open spelling slot still has seven possible visits")
+        day = try JSONDecoder().decode(MiniDailyDay.self, from: JSONEncoder().encode(day))
+        var visits: [MiniWord] = []
+        while var visit = day.memoryWindow?.visit {
+            expect(day.memoryWindow?.members.count == 7 && visits.count < 30, "The full tail must converge")
+            expect(!visits.suffix(3).contains(visit.word), "Recall still waits for three other words at the group tail")
+            expect(day.wordsToPrepare.isEmpty && !day.needsWritingPreparation,
+                   "Rotating the window does not need another AI request")
+            visits.append(visit.word)
+            visit.initial = true
+            visit.selectedAt = day.startedAt
+            visit.revealedAt = day.startedAt
+            expect(day.updateWindowVisit(visit) && day.advanceWindow(visitId: visit.id, nextId: UUID(),
+                   remembered: nil, markWrong: false, familiar: false, draft: nil, at: day.startedAt),
+                   "Recall advances on the local presentation before a receipt")
+        }
+        let passed = Array(words.prefix(10))
+        expect(visits.contains(words[10]) && day.flow?.window.members.count == 6 && day.flow?.candidateIndex == 16,
+               "A later word interleaves without admitting a seventeenth candidate")
+        expect(Set(day.learning?.progressDots.map(\.id) ?? []) == Set(passed) && day.flow?.translationWords == passed
+               && day.writingPrompts?.map(\.sentence.word) == passed && day.flow?.completed.isEmpty == true,
+               "Only the first ten passes enter spelling and translation without claiming completion")
     }
 
     private func testLegacyPreparationRequiresAllCards() {

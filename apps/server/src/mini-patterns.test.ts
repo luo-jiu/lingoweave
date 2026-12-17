@@ -158,10 +158,10 @@ test('version 8 study data migrates additively and version 12 stays untouched', 
   const future = new DatabaseSync(file);
   try {
     assert.equal(future.prepare('SELECT body FROM mini_state WHERE id=1').get()?.body, body);
-    assert.equal(future.prepare('PRAGMA user_version').get()?.user_version, 13);
-    future.exec('PRAGMA user_version=14');
-    assert.throws(() => new MiniStore(file), /newer/);
     assert.equal(future.prepare('PRAGMA user_version').get()?.user_version, 14);
+    future.exec('PRAGMA user_version=15');
+    assert.throws(() => new MiniStore(file), /newer/);
+    assert.equal(future.prepare('PRAGMA user_version').get()?.user_version, 15);
   } finally {
     future.close();
   }

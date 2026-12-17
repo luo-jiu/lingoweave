@@ -255,7 +255,7 @@ test('only failed first answers repeat and correct answers wait for explicit adv
   assert.equal(data.day().learning?.phase, 'finished');
 });
 
-test('a fifth failed first answer skips immediately, persists its priority and never invents a rating', async (t) => {
+test('an imported fifth-round skip stays historical and never invents a rating', async (t) => {
   const data = await fixture(t, [apple, book]);
   data.finishMemory();
   data.spell(book, 'book');
@@ -266,42 +266,35 @@ test('a fifth failed first answer skips immediately, persists its priority and n
     data.spell(apple, 'apple');
     data.advanceSpelling(apple);
   }
-  const session = data.day().learning;
+  const { ledger } = data.store.snapshot();
+  const session = ledger.days[0]?.learning;
   assert.ok(session);
-  assert.equal(session.phase, 'finished');
-  assert.equal(session.spellingSkips?.length, 1);
-  assert.equal(session.spellingSkips?.[0]?.round, 5);
-  assert.equal(
-    session.spellingAttempts.filter(
-      (item) => item.word.spelling === 'apple' && item.kind === 'first',
-    ).length,
-    5,
-  );
-  const card = data.store
-    .snapshot()
-    .scheduling.cards.find((card) => card.word.spelling === 'apple');
+  assert.equal(session.spellingState, 'correcting');
+  // Recreate a fully acknowledged v1 skip from before the limit was removed.
+  session.spellingSkips = [{ word: apple, round: 5, at: data.now }];
+  session.phase = 'finished';
+  session.queue = [];
+  session.spellingDraft = '';
+  session.spellingState = 'awaitingFirst';
+  const imported = new MiniStore(':memory:', { timezone });
+  t.after(() => imported.close());
+  const snapshot = imported.importLegacy({
+    requestId: randomUUID(),
+    timezone,
+    ledger,
+    reviewRecord: null,
+    reviewHistory: [],
+  });
+  assert.deepEqual(snapshot.ledger.days[0]?.learning, session);
+  const card = snapshot.scheduling.cards.find((card) => card.word.spelling === 'apple');
   assert.ok(card);
   assert.equal(card.practicePriority, 5);
   assert.equal(card.nextProbeAt, data.now + 600);
   assert.equal(card.fsrs, null);
-  assert.equal(data.store.snapshot().scheduling.probes.length, 0);
-  data.act({ ...data.context(), type: 'complete_learning' });
-  data.advanceSeconds(601);
-  const candidate = miniCandidates(
-    data.store.snapshot().ledger,
-    [book, apple],
-    data.now,
-    data.store.snapshot().scheduling,
-  );
-  assert.equal(candidate.due[0]?.word.spelling, 'apple');
-  const history = data.store.history({ kind: 'spelling_skip', word: apple });
+  assert.equal(snapshot.scheduling.probes.length, 0);
+  const history = imported.history({ kind: 'spelling_skip', word: apple });
   assert.equal(history.items[0]?.data.mastered, false);
-  const context = data.store.aiContext({ timezone });
-  assert.equal(context.summary.skippedSpellingWords, 1);
-  assert.equal(context.summary.highPriorityWords, 1);
-  const snapshot = data.store.snapshot();
-  data.reopen();
-  assert.deepEqual(data.store.snapshot(), snapshot);
+  assert.equal(imported.aiContext({ timezone }).summary.skippedSpellingWords, 1);
 });
 
 test('resuming an untouched group adopts three rounds while previously answered groups retain their facts', async (t) => {
@@ -344,7 +337,7 @@ test('resuming an untouched group adopts three rounds while previously answered 
   assert.deepEqual(legacy.day().studiedWords, marks);
 });
 
-test('daily review-only spelling skips a fifth failure and preserves previously answered legacy sessions', async (t) => {
+test('daily review-only spelling still requires a fresh first answer after five failures', async (t) => {
   const data = await fixture(t, [apple]);
   data.finishMemory();
   data.spell(apple, 'apple');
@@ -389,12 +382,17 @@ test('daily review-only spelling skips a fifth failure and preserves previously 
     });
   for (let round = 1; round <= 5; round += 1) {
     spell(`aple-${round}`);
-    if (round === 5) break;
+    assert.equal(data.day().review?.spellingState, 'correcting');
     spell('apple');
     data.act({ ...data.context(), type: 'advance_spelling', session: 'review', word: apple });
   }
+  data.reopen();
+  assert.deepEqual(data.day().review?.queue, [apple]);
+  spell('apple');
+  data.act({ ...data.context(), type: 'advance_spelling', session: 'review', word: apple });
   assert.equal(data.day().review?.phase, 'finished');
-  assert.equal(data.day().review?.spellingSkips?.[0]?.round, 5);
+  assert.deepEqual(data.day().review?.spellingSkips, []);
+  assert.equal(data.day().review?.spellingAttempts.at(-1)?.encounter, 6);
   assert.equal(data.store.snapshot().scheduling.probes.length, 0);
   assert.ok(data.store.snapshot().scheduling.cards.every((card) => card.fsrs === null));
   data.act({ ...data.context(), type: 'complete_review' });
@@ -426,7 +424,7 @@ test('daily review-only spelling skips a fifth failure and preserves previously 
   assert.deepEqual(data.day().review, answered);
 });
 
-test('skip priority schedules additional practice while preserving an existing FSRS card', async (t) => {
+test('repeated spelling misses no longer assign skip priority or change an existing FSRS card', async (t) => {
   const data = await fixture(t, [apple, book]);
   data.act({
     type: 'set_session_plan',
@@ -452,19 +450,22 @@ test('skip priority schedules additional practice while preserving an existing F
   data.advanceSpelling(book);
   for (let round = 1; round <= 5; round += 1) {
     data.spell(apple, `aple-${round}`);
-    if (round === 5) break;
+    expectConflict(() => data.advanceSpelling(apple));
     data.spell(apple, 'apple');
     data.advanceSpelling(apple);
   }
+  data.spell(apple, 'apple');
+  data.advanceSpelling(apple);
+  assert.deepEqual(data.day().learning?.spellingSkips, []);
+  assert.equal(data.store.history({ kind: 'spelling_skip', word: apple }).items.length, 0);
   const after = data.store
     .snapshot()
     .scheduling.cards.find((card) => card.word.spelling === 'apple');
   assert.ok(after);
   assert.deepEqual(after.fsrs, before.fsrs);
   assert.equal(after.dueAt, before.dueAt);
-  assert.equal(after.practicePriority, 5);
-  assert.equal(after.nextProbeAt, data.now + 600);
-  assert.ok(after.nextProbeAt < after.dueAt);
+  assert.equal(after.practicePriority, before.practicePriority);
+  assert.equal(after.nextProbeAt, before.nextProbeAt);
   assert.equal(data.store.snapshot().scheduling.probes.filter((probe) => probe.rating).length, 2);
   data.act({ ...data.context(), type: 'complete_learning' });
   data.advanceSeconds(601);
@@ -474,5 +475,5 @@ test('skip priority schedules additional practice while preserving an existing F
     data.now,
     data.store.snapshot().scheduling,
   );
-  assert.equal(candidates.due[0]?.word.spelling, 'apple');
+  assert.ok(!candidates.due.some((candidate) => candidate.word.spelling === 'apple'));
 });

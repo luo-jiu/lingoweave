@@ -6,6 +6,7 @@ struct CardFlowTests {
     static func main() async throws {
         try await testReviewWithoutReceipts()
         testMemoryAndSpelling()
+        testFinalSpellingBeforeReceipt()
         testLegacyRoundOrders()
         testNavigation()
         print("Review Next, rapid actions, stale double-clicks, legacy round boundaries, dictation and ordered journal replay passed.")
@@ -173,5 +174,34 @@ struct CardFlowTests {
         let final = flow.day
         flow.replace(day: base, review: nil, dictation: nil, pending: inputs)
         precondition(flow.day == final)
+    }
+
+    private static func testFinalSpellingBeforeReceipt() {
+        let day = MiniDevPreview.make(.learningSpelling).day
+        let flow = DesktopCardFlow()
+        flow.replace(day: day, review: nil, dictation: nil, pending: [])
+        var inputs: [MiniReviewInput] = []
+        while let session = flow.day?.learning, let word = session.currentWord {
+            precondition(flow.pendingSpellingGroup(confirmed: day) == nil)
+            let action = MiniStudyAction(type: .submitSpelling, target: .daily, dayId: day.id, session: .learning,
+                                         word: word, answer: word.spelling, advanceAfterCorrect: true)
+            let cursor = MiniReviewInput.Cursor(session)
+            guard let input = flow.accept(action, from: cursor) else { preconditionFailure("Rejected spelling answer") }
+            inputs.append(input)
+            precondition(flow.accept(action, from: cursor) == nil)
+        }
+        guard var group = flow.pendingSpellingGroup(confirmed: day) else { preconditionFailure("Missing local completion") }
+        precondition(!group.expectsAnotherGroup && group.completed.isEmpty)
+        precondition(flow.pendingSpellingGroup(confirmed: flow.day) == nil)
+        flow.replace(day: day, review: nil, dictation: nil, pending: inputs)
+        precondition(flow.pendingSpellingGroup(confirmed: day)?.groupId == group.groupId)
+        flow.replace(day: day, review: nil, dictation: nil, pending: Array(inputs.dropLast()))
+        precondition(flow.pendingSpellingGroup(confirmed: day) == nil, "A rejected final answer must restore the card")
+
+        group.groupWords.removeLast()
+        precondition(group.expectsAnotherGroup, "A remaining word and a remaining daily slot continue to the next group")
+        group.window.members.removeAll()
+        group.candidateIndex = group.candidates.count
+        precondition(!group.expectsAnotherGroup, "Exhausting this book returns to Home")
     }
 }

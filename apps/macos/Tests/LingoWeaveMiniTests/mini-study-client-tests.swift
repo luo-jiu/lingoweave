@@ -211,17 +211,28 @@ struct MiniStudyClientTests {
         expect(boundary.present(in: &displayed) && displayed.currentWord == first &&
                displayed.spellingState == .awaitingFirst && displayed.currentSpellingRound == 2,
                "The final correct answer projects the next error-only round from its input identity")
+        var queued = [wrong, restored, boundary]
+        for round in 2...5 {
+            let miss = input("wrong")
+            expect(miss.present(in: &displayed) && displayed.spellingState == .correcting && !displayed.advanceSpelling(),
+                   "Simple mode cannot advance past a rejected spelling")
+            let correction = input(first.spelling)
+            expect(correction.present(in: &displayed) && displayed.currentWord == first &&
+                   displayed.currentSpellingRound == round + 1 && displayed.spellingDraft.isEmpty,
+                   "A correction immediately starts the next single-word retry")
+            queued += [miss, correction]
+        }
         let completion = input(first.spelling)
         expect(completion.present(in: &displayed) && displayed.phase == .finished && displayed.currentWord == nil,
                "The final retry completes immediately without waiting for its receipt")
         let client = MiniStudyClient(legacyDirectory: root)
-        try client.saveReviewInputs([wrong, restored, boundary, completion])
+        try client.saveReviewInputs(queued + [completion])
         let recovered = try MiniStudyClient(legacyDirectory: root).pendingReviewInputs()
         var acknowledged = initial
         expect(wrong.present(in: &acknowledged), "The service receipt confirms the original first miss")
         for queued in recovered.dropFirst() { queued.present(in: &acknowledged) }
-        expect(acknowledged == displayed && acknowledged.spellingAttempts.count == 4,
-               "Journal recovery preserves both spelling boundaries after an acknowledged prefix")
+        expect(acknowledged == displayed && acknowledged.spellingAttempts.count == 12,
+               "Journal recovery preserves every spelling round after an acknowledged prefix")
     }
 
     private func testVersionedReviewBoundaryProjection() throws {
@@ -281,9 +292,10 @@ struct MiniStudyClientTests {
         }
         expect(clear.review?.phase == .spelling && clear.review?.spellingAttempts.isEmpty == true,
                "Completing all clear judgments reaches spelling without inventing an answer")
-        var forgotten = try fixture([word])
+        let targets = [word] + (1...7).map { MiniWord(spelling: "term\($0)", meaning: "测试\($0)") }
+        var forgotten = try fixture(targets)
         var pending: [MiniReviewInput] = []
-        for _ in 0..<3 {
+        for _ in 0..<(3 * targets.count) {
             let choose = input(.chooseJudgment, day: forgotten, judgment: .forgotten)
             pending.append(choose)
             choose.present(in: &forgotten)
@@ -294,6 +306,9 @@ struct MiniStudyClientTests {
         guard let final = pending.last, let visit = forgotten.memoryWindow?.visit else {
             preconditionFailure("The third forgotten judgment must immediately open relearning")
         }
+        expect(forgotten.memoryWindow?.size == 7 && forgotten.memoryWindow?.gap == 3
+               && forgotten.memoryWindow?.members.map(\.word) == Array(targets.prefix(7)),
+               "A new relearning window admits seven forgotten words and keeps the three-word gap")
         expect(visit.id == final.id && visit.word == word && visit.stage == 0,
                "The final judgment input identity names the immediate relearning visit")
         let nextAction = MiniStudyAction.window(.windowAdvance, dayId: forgotten.id, session: .review,
@@ -311,7 +326,7 @@ struct MiniStudyClientTests {
         let client = MiniStudyClient(legacyDirectory: root)
         try client.saveReviewInputs(pending)
         let recovered = try MiniStudyClient(legacyDirectory: root).pendingReviewInputs()
-        var afterReceipt = try fixture([word])
+        var afterReceipt = try fixture(targets)
         recovered.first?.present(in: &afterReceipt)
         for queued in recovered.dropFirst() { queued.present(in: &afterReceipt) }
         var expected = forgotten
@@ -554,7 +569,7 @@ struct MiniStudyClientTests {
             "teaching": ["focusItems": [], "memories": [], "exposures": []],
         ]
         mutate?(&payload)
-        return try JSONDecoder().decode(MiniStudySnapshot.self, from: JSONSerialization.data(withJSONObject: payload))
+        return try MiniStudySnapshot.decode(JSONSerialization.data(withJSONObject: payload))
     }
 
     private func testBackgroundMaterialsAllowOnlyUnchangedLearningActions() throws {
@@ -902,7 +917,7 @@ struct MiniStudyClientTests {
         expect(order.first == firstWord && Set(order) == Set([book, water, clean]),
                "Progress follows the server's spelling order for this group")
         let retryOnce = order[1]
-        let retryToLimit = order[2]
+        let retryRepeatedly = order[2]
         var answer = MiniStudyAction(type: .submitSpelling, target: .daily, dayId: newId, session: .learning, word: firstWord)
         answer.answer = "  " + firstWord.spelling.uppercased() + "  "
         answer.advanceOnCorrect = false
@@ -920,14 +935,14 @@ struct MiniStudyClientTests {
             var response = MiniStudyAction(type: .submitSpelling, target: .daily, dayId: newId, session: .learning, word: current)
             response.advanceOnCorrect = false
             let round = session.currentSpellingRound
-            response.answer = current == retryOnce && round > 1 ? retryOnce.spelling : "  miss-\(round)  "
+            let passRound = current == retryOnce ? 2 : 6
+            expect(round <= passRound, "A correct first answer must remove this word from the retry queue")
+            response.answer = round == passRound ? current.spelling : "  miss-\(round)  "
             snapshot = try await perform(response)
-            if current == retryToLimit, round == 5 {
-                expect(snapshot.ledger.days.last?.learning?.currentWord != retryToLimit,
-                       "The fifth failed first answer skips immediately")
-                continue
-            }
-            if snapshot.ledger.days.last?.learning?.spellingState == .correcting {
+            if round < passRound {
+                expect(snapshot.ledger.days.last?.learning?.currentWord == current &&
+                       snapshot.ledger.days.last?.learning?.spellingState == .correcting,
+                       "Every rejected spelling remains editable, including the fifth miss")
                 response.answer = current.spelling
                 snapshot = try await perform(response)
             }
@@ -936,17 +951,17 @@ struct MiniStudyClientTests {
             snapshot = try await perform(.init(type: .advanceSpelling, target: .daily, dayId: newId, session: .learning, word: current))
         }
         guard let session = snapshot.ledger.days.last?.learning else { preconditionFailure("Missing spelling result") }
-        expect(session.phase == .finished && session.spellingSkips?.map(\.word) == [retryToLimit], "The bounded loop preserves the skipped word")
+        expect(session.phase == .finished && session.spellingSkips?.isEmpty == true, "All words pass without skipping")
         expect(session.spellingAttempts.filter { $0.word == firstWord && $0.kind == .first }.count == 1
                && session.spellingAttempts.filter { $0.word == retryOnce && $0.kind == .first }.count == 2
-               && session.spellingAttempts.filter { $0.word == retryToLimit && $0.kind == .first }.count == 5,
-               "Only first-answer failures repeat, bounded at five rounds")
-        let priority = snapshot.scheduling?.cards.first { $0.word == retryToLimit }
-        expect(priority?.practicePriority == 5 && priority?.fsrs == nil,
-               "A capped word gains practice priority while retaining its independent memory state")
+               && session.spellingAttempts.filter { $0.word == retryRepeatedly && $0.kind == .first }.count == 6,
+               "Each word repeats until its first answer in a round is correct")
+        let priority = snapshot.scheduling?.cards.first { $0.word == retryRepeatedly }
+        expect(priority != nil && (priority?.practicePriority ?? 0) == 0 && priority?.fsrs == nil,
+               "Extra training does not trigger the old skip priority or an independent grade")
         snapshot = try await perform(.init(type: .completeLearning, target: .daily, dayId: newId))
         let restoredNewFlow = try await client.snapshot()
-        expect(restoredNewFlow.ledger == snapshot.ledger, "Three-round and bounded spelling facts survive reconnection")
+        expect(restoredNewFlow.ledger == snapshot.ledger, "Memory rounds and spelling retries survive reconnection")
     }
 
     private func testLiveDailyRestart(baseURL: URL, tokenFile: URL) async throws {
@@ -1294,7 +1309,8 @@ struct MiniStudyClientTests {
         let client = MiniStudyClient(baseURL: baseURL, tokenFile: tokenFile, legacyDirectory: root)
         var snapshot = try await client.importLegacy(client.prepareLegacyImport())
         expect(snapshot.ledger.days.isEmpty, "The v2 integration runs in a fresh isolated database")
-        let deck = ["apple", "book", "cat", "dog", "egg", "fish", "green"].map { MiniWord(spelling: $0, meaning: "测试 " + $0) }
+        let deck = ["apple", "book", "cat", "dog", "egg", "fish", "green", "house", "ice", "jump", "key", "lake", "moon"]
+            .map { MiniWord(spelling: $0, meaning: "测试 " + $0) }
         func perform(_ action: MiniStudyAction) async throws -> MiniStudySnapshot {
             do {
                 if action.type == .windowAdvance || action.type == .windowFamiliar,
@@ -1332,19 +1348,39 @@ struct MiniStudyClientTests {
             guard let day = snapshot.ledger.days.first(where: { $0.id == dayId }) else { preconditionFailure("Missing stable v2 group") }
             return day
         }
-        expect(current().flow?.window.members.count == 5 && current().flow?.dailyNewGoal == 2,
-               "The server keeps a five-word window separate from a two-word final goal")
-        let candidates = current().flow?.candidates ?? []
-        for start in stride(from: 0, to: candidates.count, by: 5) {
+        func prepareMissingSentences() async throws {
+            let missing = current().wordsToPrepare
+            guard !missing.isEmpty else { return }
             var prepare = MiniStudyAction(type: .addSentences, target: .daily, dayId: dayId)
-            prepare.sentences = candidates[start..<min(start + 5, candidates.count)].map {
+            prepare.sentences = missing.map {
                 MiniStudySentence(word: $0, english: "I can see the \($0.spelling).", chinese: "我看见了它。")
             }
             snapshot = try await perform(prepare)
         }
+        expect(current().flow?.groupAdmission == "sliding" && current().flow?.window.members.count == 7
+               && current().flow?.dailyNewGoal == 2 && current().wordsToPrepare == Array(deck.prefix(7)),
+               "Even a one-word goal starts with seven candidates when the deck permits")
         var correctedOnce = false
         var scratchStages = Set<Int>()
         for group in 1...5 {
+            if group > 2 {
+                let home = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
+                guard let context = home.planContext else { preconditionFailure("Missing completed home plan") }
+                expect(context.todayCompleted == true && context.canStartExtraGroup == true
+                       && context.completedNewCount == group - 1 && context.effective.dailyNewGoal == 2,
+                       "A completed plan offers exactly one optional group without changing the daily target")
+                var extra = begin
+                extra.extraGroupForDate = context.date
+                let command = MiniStudyCommand(expectedRevision: snapshot.revision, action: extra)
+                snapshot = try await client.perform(command)
+                let replay = try await client.perform(command)
+                expect(replay.revision == snapshot.revision && replay.ledger == snapshot.ledger,
+                       "Replaying a bonus start cannot add a second group")
+                let resumed = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
+                expect(resumed.planContext?.canContinue == true && resumed.planContext?.canStartExtraGroup == false,
+                       "An existing bonus group can be resumed from home")
+            }
+            try await prepareMissingSentences()
             if group == 1 {
                 guard let visit = current().memoryWindow?.visit, visit.stage == 0 else {
                     preconditionFailure("Missing full new-word card")
@@ -1362,23 +1398,6 @@ struct MiniStudyClientTests {
                 expect(current().flow?.groupWords == [visit.word] && current().learning?.currentWord == visit.word
                        && current().learning?.spellingAttempts.isEmpty == true && current().flow?.completed.isEmpty == true,
                        "Marking a word familiar leaves grouped spelling and final translation to the learner")
-            }
-            if group > 2 {
-                let home = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
-                guard let context = home.planContext else { preconditionFailure("Missing completed home plan") }
-                expect(context.todayCompleted == true && context.canStartExtraGroup == true
-                       && context.completedNewCount == group - 1 && context.effective.dailyNewGoal == 2,
-                       "A completed plan offers exactly one optional group without changing the daily target")
-                var extra = begin
-                extra.extraGroupForDate = context.date
-                let command = MiniStudyCommand(expectedRevision: snapshot.revision, action: extra)
-                snapshot = try await client.perform(command)
-                let replay = try await client.perform(command)
-                expect(replay.revision == snapshot.revision && replay.ledger == snapshot.ledger,
-                       "Replaying a bonus start cannot add a second group")
-                let resumed = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
-                expect(resumed.planContext?.canContinue == true && resumed.planContext?.canStartExtraGroup == false,
-                       "An existing bonus group can be resumed from home")
             }
             if group == 5 {
                 plan.plan?.skipTranslation = true
@@ -1442,17 +1461,26 @@ struct MiniStudyClientTests {
             expect(current().flow?.groupWords.count == 1 && current().flow?.groupIndex == group,
                    "Each group includes exactly its admitted word for mandatory spelling")
             var spell = MiniStudyAction(type: .submitSpelling, target: .daily, dayId: dayId, session: .learning, word: word)
-            spell.answer = "incorrect"
             spell.advanceOnCorrect = false
-            snapshot = try await perform(spell)
-            spell.answer = word.spelling
-            snapshot = try await perform(spell)
-            expect(current().learning?.spellingState == .readyToAdvance,
-                   "A corrected spelling stays green until an explicit Next")
             let next = MiniStudyAction(type: .advanceSpelling, target: .daily, dayId: dayId, session: .learning, word: word)
-            snapshot = try await perform(next)
-            expect(current().learning?.currentWord == word && current().learning?.spellingState == .awaitingFirst,
-                   "A previous-round first miss returns for a fresh first answer")
+            for round in 1...(group == 5 ? 5 : 1) {
+                spell.answer = round == 3 ? "" : "incorrect"
+                snapshot = try await perform(spell)
+                expect(current().learning?.spellingState == .correcting && current().learning?.spellingSkips?.isEmpty == true,
+                       "Every first miss requires correction, even when the group will skip translation")
+                if round == 5 {
+                    let restored = try await client.snapshot()
+                    expect(restored.ledger == snapshot.ledger, "The fifth correction prompt survives reload")
+                }
+                spell.answer = word.spelling
+                snapshot = try await perform(spell)
+                expect(current().learning?.spellingState == .readyToAdvance,
+                       "A corrected spelling stays green until an explicit Next")
+                snapshot = try await perform(next)
+                expect(current().learning?.currentWord == word && current().learning?.spellingState == .awaitingFirst
+                       && current().learning?.currentSpellingRound == round + 1 && current().learning?.spellingDraft == "",
+                       "A previous-round first miss returns for a fresh first answer")
+            }
             if group == 5 {
                 let groupId = current().flow?.groupId
                 spell.advanceAfterCorrect = true
@@ -1535,8 +1563,9 @@ struct MiniStudyClientTests {
             expect(current().flow?.completed.count == group && current().translation.last?.confirmedAt != nil,
                    "Next finalizes this word and immediately continues without AI feedback")
         }
-        expect(current().flow?.goalReached == true && current().paused && current().flow?.window.members.isEmpty == false,
-               "The final daily goal stops new learning while preserving unfinished window words")
+        expect(current().flow?.goalReached == true && current().paused && current().flow?.window.members.count == 6
+               && current().flow?.window.visit == nil && current().wordsToPrepare.isEmpty,
+               "The final daily goal preserves the six unfinished members without preparing another group")
         let preview = try await client.planPreview(deck: deck, timezone: "Asia/Shanghai")
         expect(preview.planContext?.completedNewCount == 5 && preview.planContext?.remainingNewCount == 0
                && preview.planContext?.effective.dailyNewGoal == 2 && preview.planContext?.canStartExtraGroup == true
@@ -1560,6 +1589,32 @@ struct MiniStudyClientTests {
         let reopened = try await MiniStudyClient(baseURL: baseURL, tokenFile: tokenFile, legacyDirectory: root).snapshot()
         expect(reopened.ledger == snapshot.ledger && reopened.revision == snapshot.revision,
                "Viewing translations preserves the interleaved visits, spelling, original translations and study revision")
+
+        plan.plan?.groupSize = 8
+        snapshot = try await perform(plan)
+        var extra = begin
+        extra.extraGroupForDate = preview.planContext?.date
+        snapshot = try await perform(extra)
+        guard let window = current().memoryWindow, let eighth = current().wordsToPrepare.last else {
+            preconditionFailure("Missing extra learning group")
+        }
+        expect(window.size == 7 && window.gap == 3 && window.members.count == 7
+               && current().groupPreparationWords.count == 8 && current().wordsToPrepare == Array(deck.suffix(2)),
+               "The final eight words reuse six prepared members and need only two more examples")
+        try await prepareMissingSentences()
+        for _ in 0..<20 {
+            guard current().flow?.groupWords.isEmpty == true, let visit = current().memoryWindow?.visit else { break }
+            if visit.stage == 0 {
+                snapshot = try await perform(.window(.windowFamiliar, dayId: dayId, session: .learning, visit: visit, draft: ""))
+            } else {
+                var choose = MiniStudyAction.window(.windowChoose, dayId: dayId, session: .learning, visit: visit, draft: "")
+                choose.remembered = true
+                snapshot = try await perform(choose)
+                snapshot = try await perform(.window(.windowAdvance, dayId: dayId, session: .learning, visit: visit, draft: ""))
+            }
+        }
+        expect(current().memoryWindow?.members.count == 7 && current().memoryWindow?.members.last?.word == eighth
+               && current().wordsToPrepare.isEmpty, "A pass admits the eighth word without another preparation request")
     }
 
     private func expect(_ condition: Bool, _ message: String) {

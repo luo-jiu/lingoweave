@@ -69,6 +69,9 @@ export class MiniExpressionGrades {
     if (!columns.some((column) => column.name === 'meaning_comment'))
       db.exec('ALTER TABLE mini_expression_grades ADD COLUMN meaning_comment TEXT');
   }
+  get busy() {
+    return !!this.active;
+  }
   setBaseUrl(url: string) {
     this.baseUrl = url;
     this.drain();

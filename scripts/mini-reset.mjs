@@ -102,7 +102,7 @@ export async function resetStudyData({ library, bundle, assertStopped, resetPref
   }
   await resetPreferences();
   const files = [
-    ...['mini', 'mini-ai', 'mini-audio', 'lingoweave'].flatMap((name) =>
+    ...['mini', 'mini-ai', 'mini-audio', 'mini-examples', 'lingoweave'].flatMap((name) =>
       [...dbSuffixes, '.lock'].map((suffix) => join(data, name + '.sqlite' + suffix)),
     ),
     ...[

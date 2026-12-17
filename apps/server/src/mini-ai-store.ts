@@ -181,7 +181,10 @@ export class MiniAiStore {
       if (!state.imported) throw new LearningError('AI_IMPORT_REQUIRED', '请先迁入原有聊天记录。');
       const shared = state.jobs.find(
         (job) =>
-          (running(job) || (input.groupId !== undefined && job.status !== 'completed')) &&
+          (running(job) ||
+            (input.kind === 'writing' &&
+              input.groupId !== undefined &&
+              job.status !== 'completed')) &&
           (input.kind === 'advisor' || input.kind === 'dialogue'
             ? job.conversationId === input.conversationId
             : job.kind === input.kind &&

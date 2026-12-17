@@ -404,19 +404,7 @@ function submitSpelling(
     ...(kind === 'first' && !correct ? { revealedAnswerAt: at } : {}),
   });
   session.spellingDraft = raw;
-  if (
-    !correct &&
-    kind === 'first' &&
-    encounter >= (session.spellingPolicy === 'retry-errors-v2' ? 3 : 5) &&
-    (session.spellingPolicy === 'retry-errors-v1' || session.spellingPolicy === 'retry-errors-v2')
-  ) {
-    (session.spellingSkips ??= []).push({
-      word,
-      round: session.spellingPolicy === 'retry-errors-v2' ? 3 : 5,
-      at,
-    });
-    session.spellingState = 'skipped';
-  } else session.spellingState = correct ? 'readyToAdvance' : 'correcting';
+  session.spellingState = correct ? 'readyToAdvance' : 'correcting';
 }
 function advanceSpelling(
   session: MiniReviewSession,
@@ -424,33 +412,16 @@ function advanceSpelling(
   seed?: string,
 ) {
   const attempt = lastSpelling(session);
+  // Only a replay of a recorded legacy skip can advance an incorrect answer.
+  const legacySkip = replay !== undefined && session.spellingState === 'skipped';
   check(
     session.phase === 'spelling' &&
-      (session.spellingState === 'readyToAdvance' || session.spellingState === 'skipped') &&
-      !!attempt,
-  );
-  check(
-    (attempt.correct || session.spellingState === 'skipped') &&
+      !!attempt &&
+      (legacySkip || (session.spellingState === 'readyToAdvance' && attempt.correct)) &&
       sameWord(attempt.word, session.queue[0]),
   );
   session.queue.shift();
-  if (
-    session.spellingPolicy === 'retry-errors-v1' ||
-    session.spellingPolicy === 'retry-errors-v2'
-  ) {
-    const first = session.spellingAttempts.find(
-      (item) =>
-        sameWord(item.word, attempt.word) &&
-        item.encounter === attempt.encounter &&
-        item.kind === 'first',
-    );
-    if (
-      first &&
-      !first.correct &&
-      attempt.encounter < (session.spellingPolicy === 'retry-errors-v2' ? 3 : 5)
-    )
-      session.queue.push(attempt.word);
-  } else if (session.fullBatchSpelling === true) {
+  if (!session.spellingPolicy && session.fullBatchSpelling === true) {
     if (
       session.queue.length === 0 &&
       session.spellingAttempts.some(
@@ -1348,8 +1319,6 @@ export function applyMiniAction(
         session.spellingState === 'readyToAdvance'
       )
         advanceSpelling(session, undefined, requestId);
-      else if (session.spellingState === 'skipped' && session.spellingPolicy !== 'retry-errors-v2')
-        advanceSpelling(session, undefined, requestId);
       return;
     case 'advance_spelling':
       check(sameWord(session.queue[0], action.word));
@@ -1358,6 +1327,44 @@ export function applyMiniAction(
     default:
       invalid();
   }
+}
+
+/** A legacy skip waiting for confirmation is still an open question. Keep the
+ * saved event and original answer, but require correction before advancing. */
+export function resumePendingSpellingCorrections(snapshot: MiniSnapshot) {
+  let changed = false;
+  for (const session of [
+    snapshot.reviewRecord?.session,
+    ...snapshot.ledger.days.flatMap((day) =>
+      day.archivedAt === undefined ? [day.review, day.learning] : [],
+    ),
+  ]) {
+    if (session?.phase !== 'spelling' || session.spellingState !== 'skipped') continue;
+    session.spellingState = 'correcting';
+    changed = true;
+  }
+  return changed;
+}
+
+// Old versions recorded a skip immediately on the third or fifth wrong first
+// answer. Never infer one from the number of attempts in a current session.
+function replaySpellingSkip(saved: MiniReviewSession, replayed: MiniReviewSession, index: number) {
+  const skip = saved.spellingSkips?.[replayed.spellingSkips?.length ?? 0];
+  const attempt = replayed.spellingAttempts.at(-1);
+  if (!skip || !attempt || attempt.correct || attempt.kind !== 'first') return;
+  const windowFlow = saved.spellingPolicy === 'retry-errors-v2';
+  if (
+    !replayed.spellingSkips ||
+    skip.round !== (windowFlow ? 3 : 5) ||
+    skip.round !== attempt.encounter ||
+    skip.at !== attempt.submittedAt ||
+    !sameWord(skip.word, attempt.word)
+  )
+    return;
+  replayed.spellingSkips.push({ word: attempt.word, round: skip.round, at: attempt.submittedAt });
+  const next = saved.spellingAttempts[index + 1];
+  const resumed = next ? next.kind === 'correction' : saved.spellingState === 'correcting';
+  if (!windowFlow || !resumed) replayed.spellingState = 'skipped';
 }
 
 /** Validate decoded legacy facts without completing, grading, or inventing missing events. */
@@ -1466,7 +1473,7 @@ export function validateMiniFacts(snapshot: MiniSnapshot): void {
       }
       replayed.relearningWords = session.relearningWords;
     }
-    for (const attempt of session.spellingAttempts) {
+    for (const [index, attempt] of session.spellingAttempts.entries()) {
       if (replayed.spellingState === 'readyToAdvance' || replayed.spellingState === 'skipped')
         advanceSpelling(replayed, roundOrders);
       check(sameWord(replayed.queue[0], attempt.word), '拼写事实与当前目标不一致。');
@@ -1475,6 +1482,7 @@ export function validateMiniFacts(snapshot: MiniSnapshot): void {
         potentialHelpAt: attempt.lastPotentialHelpAt,
         duringAttempt: attempt.helpDuringAttempt,
       });
+      replaySpellingSkip(session, replayed, index);
     }
     if (
       (replayed.spellingState === 'skipped' &&

@@ -15,6 +15,8 @@ import { MiniAudioStore } from './mini-audio-store.js';
 import { MiniAudioService } from './mini-audio-service.js';
 import { LocalMiniTtsRuntime } from './mini-audio-runtime.js';
 import { MiniVocabularyStore } from './mini-vocabulary-store.js';
+import { MiniExampleService } from './mini-example-service.js';
+import { MiniExampleLibrary } from './mini-example-library.js';
 import { MiniMaterialLibrary } from './mini-materials.js';
 import { MiniAssessmentStore } from './mini-assessment-store.js';
 import { MiniAssessmentService } from './mini-assessment-service.js';
@@ -85,6 +87,30 @@ const miniAssessment = miniStore
       }),
     )
   : null;
+function openExamples() {
+  if (!miniStore || !miniVocabulary || !miniAudio) return;
+  let library: MiniExampleLibrary | undefined;
+  try {
+    library = new MiniExampleLibrary(resolve(dataDirectory, 'mini-examples.sqlite'));
+    const service = new MiniExampleService(library, {
+      study: () => miniStore.snapshot(),
+      inputVersion: () => miniStore.exampleInputVersion + '/' + miniVocabulary.inputVersion,
+      vocabulary: () => miniVocabulary.snapshot(),
+      audio: miniAudio,
+      foregroundBusy: () => Boolean(miniAi?.busy || miniAssessment?.busy),
+      cwd: resolve(dataDirectory, 'mini-agent-workspace'),
+      executable: config.codexBin,
+    });
+    miniStore.setExampleProvider((word, level) => service.library.lookup(word, level, true));
+    return service;
+  } catch {
+    library?.close();
+    console.error(
+      'Background example library unavailable. On-demand preparation remains available.',
+    );
+  }
+}
+const examples = openExamples();
 const app = buildApp({
   logger: true,
   learning,
@@ -94,6 +120,7 @@ const app = buildApp({
           store: miniStore,
           dataDirectory,
           ai: miniAi,
+          examples,
           ...(miniAssessment ? { assessment: miniAssessment } : {}),
           ...(miniAudio ? { audio: miniAudio } : {}),
           ...(miniVocabulary ? { vocabulary: miniVocabulary } : {}),
@@ -129,6 +156,11 @@ try {
   learning.setBaseUrl(address);
   miniAi?.setBaseUrl(address);
   miniAssessment?.setBaseUrl(address);
+  try {
+    examples?.resume();
+  } catch {
+    app.log.error('Background example batch could not resume.');
+  }
 } catch {
   app.log.error({ host: config.host, port: config.port }, 'Server could not start');
   process.exitCode = 1;

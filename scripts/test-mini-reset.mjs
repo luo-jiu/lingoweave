@@ -120,6 +120,8 @@ test('resets only the app profile and keeps imported books and their sources', a
       'mini.sqlite-shm',
       'mini-ai.sqlite',
       'mini-audio.sqlite',
+      'mini-examples.sqlite',
+      'mini-examples.sqlite-wal',
       'lingoweave.sqlite',
       'audio/example.wav',
       'retired-files/archived-example.wav',

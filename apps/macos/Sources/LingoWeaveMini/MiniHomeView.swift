@@ -9,6 +9,8 @@ struct MiniHomeView: View {
     var preview = false
     var context: MiniPlanContext? = nil
     var saving = false
+    var spellingSyncStatus: String? = nil
+    var retrySpellingSave: (() -> Void)? = nil
     var retryRead: (() -> Void)? = nil
     var startExtraGroup: ((String) -> Void)? = nil
     var openPlan: (() -> Void)? = nil
@@ -97,11 +99,16 @@ struct MiniHomeView: View {
             .onChange(of: showingActivity) { _, _ in hoveredActivityDate = nil }
 
             VStack(spacing: 4) {
-                if let next = nextTaskDescription {
+                if let spellingSyncStatus {
+                    Text(spellingSyncStatus).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("homeSpellingSync")
+                    if let retrySpellingSave { Button("重试保存", action: retrySpellingSave) }
+                } else if let next = nextTaskDescription {
                     Text(next).font(.caption).foregroundStyle(.secondary)
                 }
-                homeActions
-                    .disabled(saving)
+                if spellingSyncStatus == nil || error != nil {
+                    homeActions.disabled(saving)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,7 +120,7 @@ struct MiniHomeView: View {
     }
 
     private var plan: some View {
-        let complete = context?.todayCompleted == true
+        let complete = context?.todayCompleted == true && spellingSyncStatus == nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 11) {
                 bookEmblem
@@ -153,7 +160,7 @@ struct MiniHomeView: View {
                     } else {
                         deckTitle.lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }
-                    if let bookProgress {
+                    if spellingSyncStatus == nil, let bookProgress {
                         Text(bookProgressLabel(bookProgress))
                             .font(.caption.monospacedDigit()).foregroundStyle(studyTint)
                     }
@@ -168,7 +175,7 @@ struct MiniHomeView: View {
                     Text("已有 \(context.absenceDays) 天未学习。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if !complete, !context.reviewAvailable, !context.learningAvailable, context.canStartExtraGroup != true,
+                if spellingSyncStatus == nil, !complete, !context.reviewAvailable, !context.learningAvailable, context.canStartExtraGroup != true,
                    let reason = context.blockedReason {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                 }
@@ -238,7 +245,7 @@ struct MiniHomeView: View {
             }
             HStack(spacing: 0) {
                 activityStat(completed == nil ? "新词记忆" : "完成新词",
-                             value: completed ?? activity.learnedWords, unit: "词")
+                             value: spellingSyncStatus == nil ? (completed ?? activity.learnedWords) : nil, unit: "词")
                     .help(completed == nil ? "今天完成记忆的新词，按单词与释义去重"
                           : "完成记忆、拼写及翻译确认的新词；不等待后台评价")
                 Divider().frame(height: 26).accessibilityHidden(true)
@@ -338,10 +345,10 @@ struct MiniHomeView: View {
         if prominent { button.buttonStyle(.borderedProminent) } else { button.buttonStyle(.bordered) }
     }
 
-    private func activityStat(_ title: String, value: Int, unit: String, opensDetail: Bool = false) -> some View {
+    private func activityStat(_ title: String, value: Int?, unit: String, opensDetail: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(value)").font(.system(size: 21, weight: .semibold, design: .rounded)).monospacedDigit()
+                Text(value.map(String.init) ?? "…").font(.system(size: 21, weight: .semibold, design: .rounded)).monospacedDigit()
                 Text(unit).font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 3) {
@@ -355,7 +362,7 @@ struct MiniHomeView: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue("\(value) \(unit)")
+        .accessibilityValue(value.map { "\($0) \(unit)" } ?? "正在更新")
     }
 
     private func weeklyActivity(_ activity: MiniActivityGrid) -> some View {

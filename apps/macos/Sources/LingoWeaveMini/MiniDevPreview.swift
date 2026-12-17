@@ -72,12 +72,12 @@ struct MiniDevPreview {
             MiniMemoryWindow.Visit(id: UUID(), word: $0, stage: level, openedAt: now, initial: nil,
                                    selectedAt: nil, revealedAt: nil, correctedAt: nil, draft: "")
         } : nil
-        let window = MiniMemoryWindow(version: "interleaved-v2", size: 5, gap: 3,
+        let window = MiniMemoryWindow(version: "interleaved-v2", size: MiniMemoryWindow.defaultSize, gap: 3,
                                       members: words.map { .init(word: $0, stage: level, admittedAt: now, lastVisit: nil) },
                                       visit: visit, events: [], sequence: 0, forceUnseen: false)
         day.flow = MiniLearningFlow(version: "sliding-window-v2", targetDate: String(day.id.prefix(10)), dailyNewGoal: 3,
                                     completedBeforeRun: 0, groupSize: 3, candidates: words, candidateIndex: words.count,
-                                    window: window, groupId: UUID(), groupIndex: 1, groupStartedAt: now, groupTarget: 3,
+                                    window: window, groupId: UUID(), groupIndex: 1, groupStartedAt: now, groupTarget: 3, groupAdmission: "sliding",
                                     groupWords: visit == nil ? words : [], translationWords: visit == nil ? words : [],
                                     groups: [], completed: [], goalReached: false)
         day.memory = nil
@@ -102,21 +102,14 @@ struct MiniDevPreview {
     /// Preview-only reveal/correction. This neither completes a visit nor computes a queue.
     static func editVisit(_ day: inout MiniDailyDay, choice: Bool? = nil, corrected: Bool = false,
                           draft: String? = nil, now: Date = .now) -> Bool {
-        guard let flow = day.flow, let visit = flow.window.visit else { return false }
+        guard var flow = day.flow, let visit = flow.window.visit else { return false }
         let replacement = MiniMemoryWindow.Visit(id: visit.id, word: visit.word, stage: visit.stage, openedAt: visit.openedAt,
                                                 initial: choice ?? visit.initial,
                                                 selectedAt: choice == nil ? visit.selectedAt : now,
                                                 revealedAt: choice == nil ? visit.revealedAt : now,
                                                 correctedAt: corrected ? now : visit.correctedAt, draft: draft ?? visit.draft)
-        let old = flow.window
-        let window = MiniMemoryWindow(version: old.version, size: old.size, gap: old.gap, members: old.members,
-                                      visit: replacement, events: old.events, sequence: old.sequence, forceUnseen: old.forceUnseen)
-        day.flow = MiniLearningFlow(version: flow.version, targetDate: flow.targetDate, dailyNewGoal: flow.dailyNewGoal,
-                                    completedBeforeRun: flow.completedBeforeRun, groupSize: flow.groupSize,
-                                    candidates: flow.candidates, candidateIndex: flow.candidateIndex, window: window,
-                                    groupId: flow.groupId, groupIndex: flow.groupIndex, groupStartedAt: flow.groupStartedAt,
-                                    groupTarget: flow.groupTarget, groupWords: flow.groupWords, translationWords: flow.translationWords,
-                                    groups: flow.groups, completed: flow.completed, goalReached: flow.goalReached)
+        flow.window.visit = replacement
+        day.flow = flow
         return true
     }
 

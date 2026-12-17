@@ -832,12 +832,6 @@ export function observeMiniLearningCommand(state: MiniSnapshot, action: MiniActi
         : day.learning
       : state.reviewRecord?.session;
     const last = session?.spellingAttempts.at(-1);
-    if (
-      session?.spellingPolicy === 'retry-errors-v1' &&
-      session.spellingSkips?.some((skip) => sameWord(skip.word, action.word) && skip.at === at)
-    ) {
-      prioritizePractice(state, action.word, at);
-    }
     if (last?.revealedAnswerAt !== undefined) expose(state, action.word, last.revealedAnswerAt);
     if (day) delete day.retainedLearningWord;
   }

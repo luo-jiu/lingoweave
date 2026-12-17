@@ -19,6 +19,7 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
     }
 
     enum SpellingState: String, Codable, Sendable {
+        // Old receipts can still contain skipped. Live prompts require a correct answer.
         case awaitingFirst, correcting, readyToAdvance, skipped
     }
 
@@ -161,10 +162,11 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
             let state: MiniReviewProgressDot.State
             if word == current {
                 state = .current
-            } else if spellingSkips?.contains(where: { $0.word == word }) == true {
-                state = .capped
             } else if !waiting.contains(word) {
-                state = phase == .judgment && !clearedJudgment.contains(word) ? .capped : .passed
+                // A previously skipped prompt may since have been retried and passed.
+                let skipped = spellingSkips?.contains(where: { $0.word == word }) == true
+                    && !spellingAttempts.contains { $0.word == word && $0.kind == .first && $0.correct }
+                state = (phase == .judgment && !clearedJudgment.contains(word)) || skipped ? .capped : .passed
             } else {
                 state = needsRepeat.contains(word) ? .repeatNext : .pending
             }
@@ -216,7 +218,7 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
 
         if queue.isEmpty, usesWindowFlow, let seed {
             if let targets = relearningWords, !targets.isEmpty {
-                var window = MiniMemoryWindow(version: "interleaved-v2", size: 5, gap: 3, members: [],
+                var window = MiniMemoryWindow(version: "interleaved-v2", size: MiniMemoryWindow.defaultSize, gap: 3, members: [],
                                               visit: nil, events: [], sequence: 0, forceUnseen: false)
                 for word in targets.prefix(window.size) { window.admit(word, at: time) }
                 window.selectNext(id: seed, preferred: nil, at: time)
@@ -248,9 +250,9 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
     }
 
     @discardableResult
-    mutating func submitSpelling(_ raw: String, at time: Date = .now, advanceLegacySkip: Bool = true,
-                                 advanceOnCorrect: Bool = false) -> Bool {
-        guard phase == .spelling, spellingState != .readyToAdvance, spellingState != .skipped, let word = currentWord else { return false }
+    mutating func submitSpelling(_ raw: String, at time: Date = .now, advanceOnCorrect: Bool = false) -> Bool {
+        guard phase == .spelling, spellingState == .awaitingFirst || spellingState == .correcting,
+              let word = currentWord else { return false }
         guard raw != lastSpellingAttempt?.answer else { return false }
 
         let kind: SpellingAttempt.Kind = spellingState == .awaitingFirst ? .first : .correction
@@ -268,25 +270,16 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
         ))
         spellingDraft = raw
         spellingState = correct ? .readyToAdvance : .correcting
-        if (usesWindowFlow || spellingPolicy == "retry-errors-v1"), kind == .first, !correct, encounter >= (usesWindowFlow ? 3 : 5) {
-            if spellingSkips == nil { spellingSkips = [] }
-            spellingSkips?.append(SpellingSkip(word: word, round: encounter, at: time))
-            spellingState = .skipped
-            if !usesWindowFlow && advanceLegacySkip { advanceSpelling() }
-        }
         if correct, advanceOnCorrect { advanceSpelling() }
         return true
     }
 
     @discardableResult
     mutating func advanceSpelling(seed: UUID? = nil) -> Bool {
-        guard phase == .spelling, spellingState == .readyToAdvance || spellingState == .skipped,
-              let attempt = lastSpellingAttempt else { return false }
+        guard phase == .spelling, spellingState == .readyToAdvance,
+              let attempt = lastSpellingAttempt, attempt.correct, attempt.word == currentWord else { return false }
         queue.removeFirst()
-        if usesWindowFlow || spellingPolicy == "retry-errors-v1" {
-            let first = spellingAttempts.first { $0.word == attempt.word && $0.encounter == attempt.encounter && $0.kind == .first }
-            if first?.correct == false, attempt.encounter < (usesWindowFlow ? 3 : 5) { queue.append(attempt.word) }
-        } else if fullBatchSpelling == true {
+        if fullBatchSpelling == true && spellingPolicy == nil {
             if queue.isEmpty && spellingAttempts.contains(where: {
                 $0.encounter == attempt.encounter && $0.kind == .first && !$0.correct
             }) {
@@ -295,6 +288,7 @@ struct MiniReviewSession: Codable, Equatable, Sendable {
                 }.map(\.word)
             }
         } else if attempt.kind == .correction {
+            // A correction completes this prompt. Only a correct first answer retires the word.
             queue.append(attempt.word)
         }
         spellingDraft = ""

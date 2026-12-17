@@ -9,6 +9,7 @@ import {
   type MiniAction,
   type MiniAIContextInput,
   type MiniDay,
+  type MiniExposure,
   type MiniHistoryInput,
   type MiniHistoryItem,
   type MiniHistoryPage,
@@ -24,7 +25,6 @@ import {
   currentTranslation,
   reachedTranslation,
   localDay,
-  miniPreparationWords,
   sameWord,
   spellingResultSession,
   wordKey,
@@ -43,7 +43,7 @@ function dayWords(day: MiniDay) {
   return [...day.reviewWords, ...day.learningWords];
 }
 function teachingWords(day: MiniDay) {
-  return [...day.reviewWords, ...miniPreparationWords(day)];
+  return [...day.reviewWords, ...(day.flow?.candidates ?? day.learningWords)];
 }
 function focusForWord(state: MiniSnapshot, word: MiniWord) {
   return state.teaching.focusItems.filter((focus) => focus.senseIds.includes(miniSenseId(word)));
@@ -363,6 +363,16 @@ export function validateMiniTeaching(state: MiniSnapshot) {
     '偏好身份或名称重复。',
   );
   const exposureIds = new Set<string>();
+  // The help ledger distinguishes exact spelling, meaning and phonetic (sameWord).
+  const helpKey = (id: string, session: MiniExposure['session'], word: MiniWord) =>
+    JSON.stringify([id, session, word.spelling, word.meaning, word.phonetic]);
+  const helpBySessionWord = new Map<string, MiniExposure[]>();
+  const indexHelp = (id: string, session: MiniExposure['session'], item: MiniExposure) => {
+    const key = helpKey(id, session, item.word);
+    const entries = helpBySessionWord.get(key);
+    if (entries) entries.push(item);
+    else helpBySessionWord.set(key, [item]);
+  };
   for (const item of state.teaching.exposures) {
     requireFact(
       item.audioKind === undefined || item.source === 'audio',
@@ -391,26 +401,23 @@ export function validateMiniTeaching(state: MiniSnapshot) {
       ),
       '曝光关联重点不存在。',
     );
+    if (item.dayId !== undefined && item.session !== undefined)
+      indexHelp(item.dayId, item.session, item);
+    if (item.recordId !== undefined) indexHelp(item.recordId, undefined, item);
   }
   const checkHelp = (
     session: MiniReviewSession | undefined,
-    identity: { dayId: string; session: 'review' | 'learning' } | { recordId: string },
+    id: string,
+    kind?: MiniExposure['session'],
   ) => {
     if (!session) return;
     for (const [index, attempt] of session.spellingAttempts.entries()) {
-      const helpful = state.teaching.exposures.filter(
-        (item) =>
-          item.beforeAttemptCount <= index &&
-          item.at <= attempt.submittedAt &&
-          sameWord(item.word, attempt.word) &&
-          ('dayId' in identity
-            ? item.dayId === identity.dayId && item.session === identity.session
-            : item.recordId === identity.recordId),
-      );
-      const latest = helpful.reduce<number | undefined>(
-        (value, item) => (value === undefined ? item.at : Math.max(value, item.at)),
-        undefined,
-      );
+      let latest: number | undefined;
+      const items = helpBySessionWord.get(helpKey(id, kind, attempt.word));
+      for (const item of items ?? []) {
+        if (item.beforeAttemptCount <= index && item.at <= attempt.submittedAt)
+          latest = latest === undefined ? item.at : Math.max(latest, item.at);
+      }
       requireFact(
         attempt.lastPotentialHelpAt === latest,
         '拼写帮助条件必须对应已保存且早于本次原答的真实曝光。',
@@ -418,13 +425,12 @@ export function validateMiniTeaching(state: MiniSnapshot) {
     }
   };
   for (const day of state.ledger.days) {
-    checkHelp(day.review, { dayId: day.id, session: 'review' });
-    checkHelp(day.learning, { dayId: day.id, session: 'learning' });
-    for (const group of day.flow?.groups ?? [])
-      checkHelp(group.spelling, { dayId: day.id, session: 'learning' });
+    checkHelp(day.review, day.id, 'review');
+    checkHelp(day.learning, day.id, 'learning');
+    for (const group of day.flow?.groups ?? []) checkHelp(group.spelling, day.id, 'learning');
   }
   for (const record of [state.reviewRecord, ...state.reviewHistory])
-    if (record) checkHelp(record.session, { recordId: record.id });
+    if (record) checkHelp(record.session, record.id);
 }
 
 export function validateMiniWritingLinks(state: MiniSnapshot, ids: string[], word: MiniWord) {

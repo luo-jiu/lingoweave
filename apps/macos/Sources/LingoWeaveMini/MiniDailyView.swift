@@ -51,6 +51,9 @@ struct MiniDailyView: View {
     var commands: MiniDailyCommands? = nil
     var skipsPlannedTranslation = false
     var awaitingFinalSpelling = false
+    var finalSpellingSaved = false
+    var retryFinalSpellingSave: (() -> Void)? = nil
+    var returnFromSpelling: (() -> Void)? = nil
     var saving = false
     var pauseMessage: String? = nil
     var canResume = true
@@ -165,15 +168,16 @@ struct MiniDailyView: View {
             let skip = day.flow?.version == "sliding-window-v2" && day.writingRequired != false
                 ? commands?.skipGroupTranslation : nil
             let automaticallySkips = skipsPlannedTranslation && skip != nil
+            let handingOff = automaticallySkips && awaitingFinalSpelling
             MiniReviewView(
                 session: Binding(
                     get: { day.learning ?? session },
                     set: { day.learning = $0 }
                 ),
-                onFinish: automaticallySkips && awaitingFinalSpelling ? nil : { completeLearning() },
+                onFinish: handingOff ? (retryFinalSpellingSave ?? (finalSpellingSaved ? returnFromSpelling : nil)) : { completeLearning() },
                 finishTitle: "本组拼写完成",
-                finishLabel: automaticallySkips ? "完成本组" : "开始翻译",
-                finishStatus: automaticallySkips && awaitingFinalSpelling ? "正在保存拼写，本组将按计划跳过翻译。" : nil,
+                finishLabel: handingOff ? (retryFinalSpellingSave == nil ? "返回首页" : "重试保存") : (automaticallySkips ? "完成本组" : "开始翻译"),
+                finishStatus: handingOff && finalSpellingSaved ? "拼写已保存在本机，下一组就绪后会自动打开。" : nil,
                 onSkipTranslation: automaticallySkips ? nil : skip,
                 playWord: playWord,
                 playSentence: playSentence,
@@ -708,9 +712,10 @@ private struct MiniLessonPreparationView: View {
                 Text("Getting ready").font(.headline)
                 Spacer(minLength: 8)
                 if let target = preparation.groupTarget {
-                    Text("\(target)")
+                    let count = preparation.candidateCount
+                    Text(count > target ? "目标 \(target) · 候选 \(count)" : "\(target)")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .accessibilityLabel("本组目标 \(target) 词")
+                        .accessibilityLabel(count > target ? "本组目标 \(target) 词，候选 \(count) 词" : "本组目标 \(target) 词")
                 }
             }
             ProgressView(value: preparation.progress)

@@ -338,6 +338,63 @@ function pauseSession(
   pauseDay(day, at);
   finishSession(state, at, reason);
 }
+
+/** Retire an unanswered repeat created by the old Finish transaction. Keep the
+ * original group, including any automatic card views and audio receipts. */
+export function archiveDuplicateMiniReviews(
+  state: MiniSnapshot,
+  repairs: MiniSnapshot['scheduling']['flow']['changes'],
+  at: number,
+) {
+  const rescheduled = new Map(repairs.map((change) => [wordKey(change.word), change]));
+  for (const day of state.ledger.days) {
+    const { flow, review } = day;
+    if (
+      !flow ||
+      day.archivedAt !== undefined ||
+      day.phase !== 'review' ||
+      day.writingRequired !== false ||
+      day.reviewFinishedAt !== undefined ||
+      review?.phase !== 'judgment' ||
+      review.judgmentEvents.length ||
+      review.clearedJudgments?.length ||
+      review.spellingAttempts.length ||
+      !day.reviewWords.length ||
+      day.startedAt > at
+    )
+      continue;
+    const repeated = day.reviewWords.every((word) => {
+      const change = rescheduled.get(wordKey(word));
+      if (
+        !change?.before ||
+        change.before.dueAt > day.startedAt ||
+        change.after.dueAt <= day.startedAt
+      )
+        return false;
+      return state.ledger.days.some(
+        (prior) =>
+          isMiniDayOnDate(prior, flow.targetDate) &&
+          prior.reviewFinishedAt !== undefined &&
+          prior.reviewFinishedAt <= day.startedAt &&
+          prior.reviewWords.some((item) => wordKey(item) === wordKey(word)),
+      );
+    });
+    if (!repeated) continue;
+    pauseDay(day, at);
+    day.archivedAt = at;
+    if (currentMiniPlanSession(state)?.dayId === day.id) finishSession(state, at, 'ended');
+    if (state.planning.activeDayId === day.id) {
+      state.planning.activeDayId =
+        lastWhere(
+          state.ledger.days,
+          (item) => isMiniDayOnDate(item, flow.targetDate) && item.phase !== 'finished',
+        )?.id ??
+        lastWhere(state.ledger.days, (item) => item.phase === 'finished')?.id ??
+        null;
+    }
+  }
+}
+
 function openSession(
   state: MiniSnapshot,
   day: MiniDay,

@@ -32,6 +32,10 @@ struct MiniStudyView: View {
     private var browsingWords: Bool { navigation.isBrowsing }
     @StateObject private var cardFlow = DesktopCardFlow()
     @State private var desktopPlanRevision = -1
+    @State private var completedGroupRevision = -1
+    @State private var groupPlanReadFailed = false
+    @State private var savedSpellingGroup: UUID?
+    @State private var unsavedSpellingGroup: UUID?
     @ObservedObject private var cardWriter = DesktopApplication.writer
     @State private var translationReviewDate = Date.now
     @State private var selectedTranslationTaskId: String?
@@ -58,7 +62,7 @@ struct MiniStudyView: View {
     @State private var dailyLedger: MiniDailyLedger?
     @State private var activeDailyID: String?
     @State private var dailyError: String?
-    @State private var preparationDay: String?
+    @State private var preparingLesson: String?
     @State private var preparationError: String?
     @State private var gradingAttempt: UUID?
     @State private var gradingError: String?
@@ -147,6 +151,38 @@ struct MiniStudyView: View {
         return dailyDay
     }
 
+    private var pendingSpellingFlow: MiniLearningFlow? {
+        guard !isPreview, serviceSnapshot?.planning.longTerm.skipTranslation == true else { return nil }
+        return cardFlow.pendingSpellingGroup(confirmed: dailyDay)
+    }
+
+    private var spellingSyncStatus: String? {
+        if let groupId = pendingSpellingFlow?.groupId {
+            if unsavedSpellingGroup == groupId { return "拼写尚未写入本机。" }
+            return savedSpellingGroup == groupId ? "拼写已保存在本机，学习记录正在同步。" : "正在写入本机…"
+        }
+        return desktopPlanRevision < completedGroupRevision ? "本组已完成，正在更新今日计划。" : nil
+    }
+
+    private func finishLocalSpelling(_ groupId: UUID) async {
+        let written = await cardWriter.flushToDisk()
+        guard !Task.isCancelled, let flow = pendingSpellingFlow, flow.groupId == groupId else { return }
+        guard written else { unsavedSpellingGroup = groupId; return }
+        unsavedSpellingGroup = nil
+        savedSpellingGroup = groupId
+        guard navigation.panel == .study else { return }
+        if !flow.expectsAnotherGroup { goHome() }
+        else if canIntroduceAtBoundary {
+            openSupplement(.patterns)
+            patternsBeforeNextGroup = true
+        }
+    }
+
+    private var retrySpellingSave: (() -> Void)? {
+        guard let id = pendingSpellingFlow?.groupId, unsavedSpellingGroup == id else { return nil }
+        return { Task { await finishLocalSpelling(id) } }
+    }
+
     private var isPreview: Bool {
         #if DEBUG
         devStage.isPreview
@@ -189,7 +225,7 @@ struct MiniStudyView: View {
         if showingProbe { return ("Check", "独立检验") }
         if showingPlan { return ("学习计划", "学习计划") }
         if showingHome {
-            let title = planContext?.todayCompleted == true && !showingReview ? "今日完成" : "首页"
+            let title = planContext?.todayCompleted == true && !showingReview && spellingSyncStatus == nil ? "今日完成" : "首页"
             return (title, title)
         }
         if mode == .chat { return (advisorChat ? "AI 聊天" : "Chat", "AI 聊天") }
@@ -239,6 +275,7 @@ struct MiniStudyView: View {
     }
 
     private var hasStudyToReturnTo: Bool {
+        if pendingSpellingFlow != nil { return false }
         if showingReview { return reviewRecord?.session.phase != .finished }
         guard let day = dailyDay else { return false }
         return day.phase != .finished && day.flow?.goalReached != true
@@ -260,9 +297,11 @@ struct MiniStudyView: View {
         } else {
             browse = nil
         }
+        let planError = groupPlanReadFailed && desktopPlanRevision < completedGroupRevision ? "本组已完成，暂时无法读取最新计划。" : nil
         return MiniHomeView(day: dailyDay, ledger: dailyLedger, start: { resumeStudy($0) },
-                            error: reviewError ?? dailyError, legacyReview: showingReview ? reviewRecord?.session : nil,
-                            preview: isPreview, context: planContext, saving: savingStudy, retryRead: beginDaily,
+                            error: reviewError ?? dailyError ?? planError, legacyReview: showingReview ? reviewRecord?.session : nil,
+                            preview: isPreview, context: planContext, saving: savingStudy, spellingSyncStatus: spellingSyncStatus,
+                            retrySpellingSave: retrySpellingSave, retryRead: beginDaily,
                             startExtraGroup: { resumeStudy(extraGroupForDate: $0) }, openPlan: openLearningPlan,
                             deckName: deckTitle, deckDetail: isPreview ? nil : vocabulary?.activeSelectionDetail,
                             bookId: isPreview ? nil : vocabulary?.activeBook?.id, openWords: browse,
@@ -365,6 +404,15 @@ struct MiniStudyView: View {
     }
 
     var body: some View {
+        studyPanel
+        .task(id: pendingSpellingFlow?.groupId) {
+            savedSpellingGroup = nil
+            unsavedSpellingGroup = nil
+            if let groupId = pendingSpellingFlow?.groupId { await finishLocalSpelling(groupId) }
+        }
+    }
+
+    private var studyPanel: some View {
         panelContent
         .onAppear {
             audio.setVolume(audioVolume)
@@ -393,13 +441,15 @@ struct MiniStudyView: View {
             }
         }
         .onChange(of: audioPrefetchTargets) { prefetchAudio() }
+        .onChange(of: audioPreparationScope) { prefetchAudio() }
         .onChange(of: dailyDay) { previous, current in
+            if previous?.preparationScope != current?.preparationScope { preparationError = nil }
             if isPreview, localReviewIntent == .review, previous?.id == current?.id,
                previous?.phase == .review, current?.phase != .review { goHome() }
             startBackgroundPreparationIfNeeded()
         }
         .onChange(of: aiSubmitting) { startBackgroundPreparationIfNeeded() }
-        .onChange(of: preparationDay) { startBackgroundPreparationIfNeeded() }
+        .onChange(of: preparingLesson) { startBackgroundPreparationIfNeeded() }
         .onChange(of: aiSnapshot?.imported) { startBackgroundPreparationIfNeeded() }
         .onChange(of: serviceSnapshot?.planning.longTerm.skipTranslation) { startBackgroundPreparationIfNeeded() }
         .onChange(of: effectiveAudioMuted) { synchronizeAudio() }
@@ -754,7 +804,9 @@ struct MiniStudyView: View {
                 [.word(word)] + (savedSentence(for: word).map { [.sentence($0)] } ?? [])
             }
         }
-        return current + MiniLessonPreparation.audioTargets(for: day)
+        let lesson = lessonPreparation(for: day)
+        let includeReserves = lesson?.steps.allSatisfy { $0.status == .complete } ?? true
+        return current + MiniLessonPreparation.audioTargets(for: day, includeReserves: includeReserves)
     }
 
     private func synchronizeAudio() {
@@ -785,7 +837,7 @@ struct MiniStudyView: View {
     private var audioPreparationScope: String {
         let mode = isPreview ? "preview:" : "study:"
         if let record = reviewRecord, showingReview { return mode + "review:" + record.id.uuidString.lowercased() }
-        return mode + (dailyDay?.id ?? "none")
+        return mode + (dailyDay?.preparationScope ?? "none")
     }
 
     private func prefetchAudio() { audio.prefetch(audioPrefetchTargets, scope: audioPreparationScope) }
@@ -803,8 +855,8 @@ struct MiniStudyView: View {
         guard day.phase == .learning else { return nil }
         let scope = audioPreparationScope
         let job = preparationJob(for: day, kind: .prepare)
-        let preparingExamples = preparationDay == day.id || (preparationError == nil && (
-            job?.status.isActive == true || (pendingAIRequest?.kind == .prepare && pendingAIRequest?.dayId == day.id)
+        let preparingExamples = preparingLesson == day.preparationScope || (preparationError == nil && (
+            job?.status.isActive == true || (pendingAIRequest?.kind == .prepare && pendingAIRequest?.dayId == day.id && pendingAIRequest?.groupId == day.flow?.groupId)
         ))
         let examplesError = preparationError ?? job?.error
             ?? (aiSnapshot?.imported != true && !isPreview ? aiError : nil)
@@ -817,12 +869,9 @@ struct MiniStudyView: View {
 
     private func retryLessonPreparation() {
         guard let day = dailyDay else { return }
-        let words = day.preparationWords
-        let included = Set(words)
-        let sentences = day.sentences.filter { included.contains($0.word) }
-        audio.retryPreparation(words.map { .word($0) } + sentences.map { .sentence($0) },
+        audio.retryPreparation(MiniLessonPreparation.audioTargets(for: day, includeReserves: false),
                                scope: audioPreparationScope)
-        if !day.wordsToPrepare.isEmpty { startPreparation() }
+        if !day.wordsToPrepare.isEmpty { startPreparation(allowRetry: true) }
     }
 
     @ViewBuilder
@@ -968,7 +1017,7 @@ struct MiniStudyView: View {
                     updateDaily { $0 = replacement; return true }
                 }
             ),
-            preparing: preparationDay == day.id || preparingJob?.status.isActive == true,
+            preparing: preparingLesson == day.preparationScope || preparingJob?.status.isActive == true,
             preparationError: preparingJob?.error ?? preparationError ?? aiError,
             grading: gradingAttempt != nil || gradingJob?.status.isActive == true,
             gradingError: gradingError ?? gradingJob?.error ?? aiError,
@@ -979,7 +1028,10 @@ struct MiniStudyView: View {
             hasNextReviewGroup: (planContext?.dueCount ?? 0) > day.reviewWords.count,
             commands: isPreview ? nil : dailyCommands(day),
             skipsPlannedTranslation: serviceSnapshot?.planning.longTerm.skipTranslation == true,
-            awaitingFinalSpelling: dailyDay?.flow?.groupId != day.flow?.groupId || dailyDay?.learning?.phase != .finished,
+            awaitingFinalSpelling: pendingSpellingFlow != nil,
+            finalSpellingSaved: day.flow.map { $0.groupId == savedSpellingGroup } ?? false,
+            retryFinalSpellingSave: retrySpellingSave,
+            returnFromSpelling: returnToHome,
             saving: savingStudyControls,
             pauseMessage: isPreview ? nil : pauseMessage(for: day),
             canResume: isPreview || planContext?.pendingGroups.first(where: { $0.dayId == day.id })?.canContinue == true,
@@ -1252,6 +1304,7 @@ struct MiniStudyView: View {
             openStudy()
             return
         }
+        guard spellingSyncStatus == nil else { return }
         guard serviceSnapshot != nil, let planContext else {
             beginDaily()
             return
@@ -1793,7 +1846,7 @@ struct MiniStudyView: View {
         }
         activeDailyID = day?.id
         if day?.paused == true || day?.phase == .finished {
-            preparationDay = nil
+            preparingLesson = nil
         }
         dailyError = nil
         reviewError = nil
@@ -1853,8 +1906,19 @@ struct MiniStudyView: View {
                     cardViewRequests.removeValue(forKey: id)
                 }
                 if let previous, skippedLearningGroup(previous, in: canonical) {
+                    completedGroupRevision = max(completedGroupRevision, canonical.revision)
+                    groupPlanReadFailed = false
                     if navigation.panel == .study { continueAfterLearningGroup(previous) }
-                    if studyTransition == nil { Task { try? await refreshPlanContext(generation: generation) } }
+                    if desktopPlanRevision < completedGroupRevision {
+                        Task {
+                            do { try await refreshPlanContext(generation: generation) }
+                            catch {
+                                if generation == serviceGeneration, desktopPlanRevision < completedGroupRevision {
+                                    groupPlanReadFailed = true
+                                }
+                            }
+                        }
+                    }
                 }
             }
             try await cardWriter.connect(serviceSnapshot ?? snapshot)
@@ -2153,6 +2217,8 @@ struct MiniStudyView: View {
                 await continueAfterReview(entry)
             })
         }, completeLearning: {
+            guard self.navigation.panel == .study, cardFlow.day?.id == day.id, cardFlow.day?.flow?.groupId == day.flow?.groupId,
+                  cardFlow.day?.learning?.phase == .finished, pendingSpellingFlow == nil else { return }
             let title = day.flow != nil && serviceSnapshot?.planning.longTerm.skipTranslation == true
                 ? "正在完成本组…" : "正在进入本组翻译…"
             transitionStudy(dailyAction(.completeLearning, dayId: day.id), title: title, afterSave: { startPreparation() })
@@ -2331,7 +2397,7 @@ struct MiniStudyView: View {
 
     private func preparationJob(for day: MiniDailyDay, kind: MiniAIJob.Kind? = nil) -> MiniAIJob? {
         aiSnapshot?.jobs.last {
-            $0.dayId == day.id && ($0.kind == .prepare || ($0.kind == .writing && $0.groupId == day.flow?.groupId)) &&
+            $0.dayId == day.id && $0.groupId == day.flow?.groupId && ($0.kind == .prepare || $0.kind == .writing) &&
                 (kind == nil || $0.kind == kind)
         }
     }
@@ -2354,16 +2420,16 @@ struct MiniStudyView: View {
             Task { await prepareDaily(retrying: true) }
             return
         }
-        guard let day = dailyDay, !day.paused, !aiSubmitting, preparationDay != day.id,
+        guard let day = dailyDay, !day.paused, !aiSubmitting, preparingLesson != day.preparationScope,
               preparationKind(for: day) != nil else { return }
         let generation = serviceGeneration
-        preparationDay = day.id
+        preparingLesson = day.preparationScope
         preparationError = nil
         Task {
-            defer { if generation == serviceGeneration, preparationDay == day.id { preparationDay = nil } }
+            defer { if generation == serviceGeneration, preparingLesson == day.preparationScope { preparingLesson = nil } }
             // Reconcile uncertain starts and stale running jobs before deciding which missing work to retry.
             await connectAI(generation: generation)
-            guard generation == serviceGeneration, !isPreview, dailyDay?.id == day.id,
+            guard generation == serviceGeneration, !isPreview, dailyDay?.preparationScope == day.preparationScope,
                   !showingHome, !showingPlan, !browsingWords, !showingProbe, supplement == nil, mode == .words else { return }
             if let aiError { preparationError = aiError; return }
             await prepareDaily(retrying: allowRetry, foreground: true)
@@ -2372,7 +2438,7 @@ struct MiniStudyView: View {
 
     private func backgroundPreparationKind(for day: MiniDailyDay) -> MiniAIJob.Kind? {
         let kind = preparationKind(for: day)
-        // Reading can begin with the first prepared cards while examples for later cards are still arriving.
+        // Independent writing prompts can prepare alongside this group's example task.
         if kind == .prepare, day.phase == .learning, day.flow != nil, day.needsWritingPreparation,
            serviceSnapshot?.planning.longTerm.skipTranslation != true,
            let examples = preparationJob(for: day, kind: .prepare), examples.status != .completed {
@@ -2383,7 +2449,7 @@ struct MiniStudyView: View {
 
     private func startBackgroundPreparationIfNeeded() {
         guard supplement == nil, !isPreview, !showingHome, !showingPlan, !showingProbe, !browsingWords, !showingReview, mode == .words,
-              let day = dailyDay, !day.paused, !aiSubmitting, preparationDay == nil, pendingAIRequest == nil,
+              let day = dailyDay, !day.paused, !aiSubmitting, preparingLesson == nil, pendingAIRequest == nil,
               aiSnapshot?.imported == true, aiError == nil, let kind = backgroundPreparationKind(for: day) else { return }
         if let previous = preparationJob(for: day, kind: kind), previous.status != .completed,
            previous.stoppedByTranslationSetting != true { return }
@@ -2391,12 +2457,12 @@ struct MiniStudyView: View {
     }
 
     private func prepareDaily(retrying: Bool, foreground: Bool = false) async {
-        if !foreground && !retrying && (preparationDay != nil || supplement != nil || showingHome || showingPlan || showingProbe || browsingWords || mode != .words) { return }
+        if !foreground && !retrying && (preparingLesson != nil || supplement != nil || showingHome || showingPlan || showingProbe || browsingWords || mode != .words) { return }
         guard let day = dailyDay, !day.paused, day.writingRequired != false else { return }
         #if DEBUG
         if isPreview {
             updateDaily { $0.addSentences(MiniDevPreview.sentences(for: $0.wordsToPrepare)) }
-            preparationDay = nil
+            preparingLesson = nil
             preparationError = nil
             return
         }
@@ -2409,13 +2475,14 @@ struct MiniStudyView: View {
            appliedAIJobs[finished.id] != finished.updatedAt { return }
         preparationError = nil
         if let previous = preparationJob(for: day, kind: kind),
-           previous.status != .completed, previous.stoppedByTranslationSetting != true,
-           (kind == .writing && day.flow != nil || previous.model == aiSelection.model && previous.effort == aiSelection.effort) {
-            guard retrying || (foreground && kind == .prepare) else { return }
-            await controlAI(previous, retry: true)
-            return
+           previous.status != .completed, previous.stoppedByTranslationSetting != true {
+            guard retrying else { return }
+            if kind == .writing && day.flow != nil || previous.model == aiSelection.model && previous.effort == aiSelection.effort {
+                await controlAI(previous, retry: true)
+                return
+            }
         }
-        await startAI(MiniAIStart(kind: kind, dayId: day.id, groupId: kind == .writing ? day.flow?.groupId : nil,
+        await startAI(MiniAIStart(kind: kind, dayId: day.id, groupId: day.flow?.groupId,
                                  model: aiSelection.model, effort: aiSelection.effort))
     }
 
@@ -2469,8 +2536,9 @@ struct MiniStudyView: View {
         guard request.kind == .prepare || request.kind == .writing,
               let day = dailyLedger?.days.last(where: { $0.id == request.dayId }) else { return false }
         return day.archivedAt != nil || planContext?.includesDay(day) == false ||
-            (request.kind == .writing && ((serviceSnapshot?.planning.longTerm.skipTranslation == true && day.phase != .translation) ||
-                (request.groupId != nil && (request.groupId != day.flow?.groupId || day.phase == .finished))))
+            request.groupId != day.flow?.groupId ||
+            (request.groupId != nil && day.phase == .finished) ||
+            (request.kind == .writing && serviceSnapshot?.planning.longTerm.skipTranslation == true && day.phase != .translation)
     }
 
     private func connectAI(generation: UUID) async {
@@ -2895,6 +2963,11 @@ struct MiniStudyView: View {
         previewWordIndex = 0
         devGeneration = UUID()
         serviceGeneration = UUID()
+        desktopPlanRevision = -1
+        completedGroupRevision = -1
+        groupPlanReadFailed = false
+        savedSpellingGroup = nil
+        unsavedSpellingGroup = nil
         refreshingPlanDate = false
         serviceBusy = false
         vocabularyBusy = false
@@ -2917,7 +2990,7 @@ struct MiniStudyView: View {
         dailyLedger = nil
         activeDailyID = nil
         dailyError = nil
-        preparationDay = nil
+        preparingLesson = nil
         aiObservation?.cancel()
         aiObservation = nil
         aiSnapshot = nil
@@ -2944,7 +3017,7 @@ struct MiniStudyView: View {
         activeDailyID = preview.day.id
         switch stage {
         case .learningPreparing:
-            preparationDay = preview.day.id
+            preparingLesson = preview.day.preparationScope
         case .learningError:
             preparationError = "开发示例：备课连接中断，可重试查看恢复后的界面。"
         case .translationGrading, .translationError, .translationFeedback:

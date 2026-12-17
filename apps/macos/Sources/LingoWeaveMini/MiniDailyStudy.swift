@@ -273,10 +273,45 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
         }
     }
 
-    var preparationWords: [MiniWord] { flow?.candidates ?? learningWords }
+    var preparationScope: String {
+        flow.map { id + ":" + $0.groupId.uuidString.lowercased() } ?? id
+    }
+
+    var preparationWords: [MiniWord] {
+        guard let flow else { return learningWords }
+        guard phase != .finished, !flow.goalReached, flow.groupTarget > 0 else { return [] }
+        if learning != nil { return flow.groupWords }
+
+        let members = flow.window.members.map(\.word)
+        let windowWords = flow.window.visit.map { visit in
+            [visit.word] + members.filter { MiniDailyWordKey($0) != MiniDailyWordKey(visit.word) }
+        } ?? members
+        let remaining = max(0, flow.groupTarget - flow.groupWords.count)
+        let admissions: Int
+        if flow.groupAdmission == "sliding" {
+            // Every pass except the last may open another slot. Include unfilled
+            // window slots too, e.g. while a new group waits for review to finish.
+            admissions = max(0, remaining + flow.window.size - 1 - members.count)
+        } else if flow.groupAdmission == "fixed" {
+            admissions = max(0, remaining - members.count)
+        } else {
+            // Older groups keep their original window rotation across a restart.
+            admissions = members.isEmpty ? remaining + flow.window.size - 1 : max(0, remaining - 1)
+        }
+        let upcoming = flow.candidates.dropFirst(flow.candidateIndex).prefix(admissions)
+        let words = flow.groupWords + windowWords + upcoming
+        return flow.groupAdmission == "fixed" ? Array(words.prefix(flow.groupTarget)) : words
+    }
+
+    var groupPreparationWords: [MiniWord] {
+        // Only unversioned windows prepared their reserves separately.
+        guard let flow, flow.groupAdmission == nil else { return preparationWords }
+        return Array(preparationWords.prefix(flow.groupTarget))
+    }
 
     var wordsToPrepare: [MiniWord] {
-        preparationWords.filter { word in !sentences.contains { $0.word == word } }
+        let saved = Set(sentences.map { MiniDailyWordKey($0.word) })
+        return groupPreparationWords.filter { !saved.contains(MiniDailyWordKey($0)) }
     }
 
     var nextUnstudiedWord: MiniWord? {
@@ -337,7 +372,7 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
         let reachedTarget = !flow.groupWords.isEmpty && flow.groupWords.count >= flow.groupTarget
         var firstAdded: MiniWord?
         if passed && !reachedTarget {
-            while window.members.count < window.size, flow.candidateIndex < flow.candidates.count {
+            while window.members.count < flow.learningWindowCapacity, flow.candidateIndex < flow.candidates.count {
                 let word = flow.candidates[flow.candidateIndex]
                 flow.candidateIndex += 1
                 if learningWords.contains(where: { MiniDailyWordKey($0) == MiniDailyWordKey(word) }) { continue }
@@ -361,7 +396,9 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
             flow.writingDrafts = nil
             learningStartedAt = learningStartedAt ?? at
         } else {
-            window.selectNext(id: nextId, preferred: firstAdded, at: at)
+            // New arrivals join the back of the queue, even on rapid familiar marks.
+            let preferred = flow.groupAdmission == "sliding" ? nil : firstAdded
+            window.selectNext(id: nextId, preferred: preferred, at: at, memberLimit: flow.learningWindowCapacity)
         }
         flow.window = window
         self.flow = flow
@@ -455,9 +492,7 @@ struct MiniDailyDay: Codable, Equatable, Sendable, Identifiable {
         let targets: [MiniWord]
         let prepared: [MiniWritingPrompt]
         if let flow, learning == nil {
-            guard !flow.goalReached else { return false }
-            let extra = max(0, flow.groupTarget - flow.groupWords.count - 1)
-            targets = flow.groupWords + flow.window.members.map(\.word) + flow.candidates.dropFirst(flow.candidateIndex).prefix(extra)
+            targets = preparationWords
             prepared = flow.writingDrafts ?? []
         } else {
             targets = flow?.groupWords ?? (reviewWords + learningWords)

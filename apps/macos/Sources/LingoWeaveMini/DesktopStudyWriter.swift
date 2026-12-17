@@ -271,17 +271,47 @@ final class DesktopStudyWriter: ObservableObject {
     }
 
     func flushToDisk() async -> Bool {
-        // The window can quit even with an unavailable backend, once local inputs are durable.
-        let queued = records
+        // Stage navigation and quit wait exclusively for inputs already queued
+        // at this boundary. HTTP dispatch can remain offline indefinitely.
+        let ids = records.map(\.input.id)
         do {
-            for record in queued {
-                if let write = initialWrites[record.input.id] { try await write.value }
-            }
-            return true
+            try await awaitLocalWrites(ids)
         } catch {
-            notice = "操作暂未写入本机，请保留窗口并重试。"
-            return false
+            retryLocalWrites()
+            do {
+                try await awaitLocalWrites(ids)
+            } catch {
+                notice = "操作暂未写入本机，请保留窗口并重试。"
+                return false
+            }
         }
+        return true
+    }
+
+    private func awaitLocalWrites(_ ids: [UUID]) async throws {
+        for id in ids {
+            if let write = initialWrites[id] { try await write.value }
+        }
+    }
+
+    // One failed append also stops its successors to preserve the recoverable
+    // prefix. Rebuild that chain in order, including when HTTP is unavailable.
+    // Never write an original input again once its successful append is known:
+    // the dispatcher may have replaced it with an exact command envelope.
+    private func retryLocalWrites() {
+        var prior: Task<Void, Error>?
+        for record in records {
+            guard let original = initialWrites[record.input.id] else { continue }
+            let predecessor = prior
+            let retry = Task {
+                try await predecessor?.value
+                do { try await original.value }
+                catch { try await journal.store(record) }
+            }
+            initialWrites[record.input.id] = retry
+            prior = retry
+        }
+        writeTail = prior
     }
 
     func whenSettled() async throws {
@@ -297,10 +327,7 @@ final class DesktopStudyWriter: ObservableObject {
             try await write.value
             initialWrites[record.input.id] = nil
         } catch {
-            // Only the dispatcher may replace this write. Quit checks merely
-            // observe it, so an older write cannot replace a transmitted envelope.
-            let retry = Task { try await journal.store(record) }
-            initialWrites[record.input.id] = retry
+            retryLocalWrites()
             throw error
         }
     }
@@ -366,10 +393,7 @@ final class DesktopStudyWriter: ObservableObject {
                 try await acknowledge(record, current: current)
                 return
             }
-            if record.input.localAudio == nil, let old = record.command, old.occurredAt != nil, current.revision > old.expectedRevision,
-               record.input.matches(current) || record.atTranslationBoundary(in: current) ||
-               (record.standalone && (record.anchor != nil || old.action.type == .hideCard) &&
-                MiniStudyClient.eligibleRebase(command: old, before: base, after: current)) {
+            if await canRebase(record, before: base, after: current) {
                 // An explicit revision conflict means the server did not accept this
                 // envelope. Preserve its input ID, prompt identity and original time.
                 record.command = envelope(for: record, revision: current.revision)
@@ -399,6 +423,18 @@ final class DesktopStudyWriter: ObservableObject {
             return
         }
         try await acknowledge(record, current: latest)
+    }
+
+    private func canRebase(_ record: DesktopStudyRecord, before: MiniStudySnapshot, after: MiniStudySnapshot) async -> Bool {
+        guard record.input.localAudio == nil, let command = record.command, command.occurredAt != nil,
+              after.revision > command.expectedRevision else { return false }
+        if record.input.matches(after) || record.atTranslationBoundary(in: after) { return true }
+        guard record.standalone, record.anchor != nil || command.action.type == .hideCard else { return false }
+        // The fallback compares the complete service histories, including fields
+        // the native UI does not use. Keep that conflict-only work off the UI actor.
+        return await Task.detached(priority: .utility) {
+            MiniStudyClient.eligibleRebase(command: command, before: before, after: after)
+        }.value
     }
 
     private func acknowledge(_ record: DesktopStudyRecord, current latest: MiniStudySnapshot?) async throws {

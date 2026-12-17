@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { miniDefaultWindowSize } from '@lingoweave/contracts';
 import type {
   MiniAction,
   MiniDay,
@@ -41,9 +42,11 @@ export interface MiniFlowOptions {
 export function makeMiniWindow(words: MiniWord[], at: number, nextId?: string): MiniWindow {
   const window: MiniWindow = {
     version: 'interleaved-v2',
-    size: 5,
+    size: miniDefaultWindowSize,
     gap: 3,
-    members: words.slice(0, 5).map((word) => ({ word, stage: 0, admittedAt: at, lastVisit: null })),
+    members: words
+      .slice(0, miniDefaultWindowSize)
+      .map((word) => ({ word, stage: 0, admittedAt: at, lastVisit: null })),
     visit: null,
     events: [],
     sequence: 0,
@@ -59,10 +62,12 @@ export function selectMiniWindowVisit(
   at: number,
   preferred?: MiniWord,
   nextId?: string,
+  memberLimit?: number,
 ) {
   if (window.visit) return;
-  const unseen = window.members.find((item) => item.lastVisit === null);
-  const eligible = window.members
+  const members = window.members.slice(0, memberLimit);
+  const unseen = members.find((item) => item.lastVisit === null);
+  const eligible = members
     .filter((member) => {
       if (member.lastVisit === null) return false;
       const others = new Set(
@@ -72,15 +77,15 @@ export function selectMiniWindowVisit(
           )
           .map((event) => key(event.word)),
       );
-      return others.size >= Math.min(window.gap, window.members.length - 1);
+      return others.size >= Math.min(window.gap, members.length - 1);
     })
     .sort((a, b) => (a.lastVisit ?? 0) - (b.lastVisit ?? 0));
   const member =
-    window.members.find((item) => same(item.word, preferred)) ??
+    members.find((item) => same(item.word, preferred)) ??
     (window.forceUnseen ? unseen : undefined) ??
     eligible[0] ??
     unseen ??
-    [...window.members].sort((a, b) => (a.lastVisit ?? 0) - (b.lastVisit ?? 0))[0];
+    [...members].sort((a, b) => (a.lastVisit ?? 0) - (b.lastVisit ?? 0))[0];
   if (!member) return;
   // One early revisit is allowed before the remaining unseen member gets its turn.
   window.forceUnseen = member.lastVisit !== null && unseen !== undefined;
@@ -122,6 +127,7 @@ export function makeMiniFlow(
   );
   return {
     version: 'sliding-window-v2',
+    groupAdmission: 'sliding',
     targetDate: dateAt(at, timezone),
     dailyNewGoal: options.dailyNewGoal,
     ...(options.extraGroupTarget === undefined
@@ -129,13 +135,13 @@ export function makeMiniFlow(
       : { extraGroupTarget: options.extraGroupTarget }),
     completedBeforeRun: options.completedToday ?? 0,
     groupSize: options.groupSize,
-    candidates: candidates.slice(0, remaining + 5),
+    candidates: candidates.slice(0, remaining + miniDefaultWindowSize),
     candidateIndex: 0,
     window: makeMiniWindow([], at),
     groupId: randomUUID(),
     groupIndex: 1,
     groupStartedAt: at,
-    groupTarget: Math.min(options.groupSize, remaining),
+    groupTarget: Math.min(options.groupSize, remaining, candidates.length),
     groupWords: [],
     translationWords: [],
     groups: [],
@@ -158,15 +164,26 @@ function remainingFlow(flow: MiniFlow) {
   );
 }
 
-/** Only admitted words become learning targets; reserved material never creates learning facts. */
+function remainingGroupSlots(flow: MiniFlow) {
+  return flow.groupAdmission === 'fixed'
+    ? Math.max(0, flow.groupTarget - flow.groupWords.length)
+    : undefined;
+}
+
+function availableGroupWords(flow: MiniFlow) {
+  return (
+    flow.groupWords.length +
+    flow.window.members.length +
+    (flow.candidates.length - flow.candidateIndex)
+  );
+}
+
 function fillLearningWindow(day: MiniDay, at: number): MiniWord | undefined {
   const flow = day.flow;
   requireFlow(flow);
   let first: MiniWord | undefined;
-  while (
-    flow.window.members.length < flow.window.size &&
-    flow.candidateIndex < flow.candidates.length
-  ) {
+  const capacity = Math.min(flow.window.size, remainingGroupSlots(flow) ?? flow.window.size);
+  while (flow.window.members.length < capacity && flow.candidateIndex < flow.candidates.length) {
     const word = flow.candidates[flow.candidateIndex];
     requireFlow(word);
     flow.candidateIndex += 1;
@@ -203,7 +220,14 @@ export function beginMiniFlowLearning(day: MiniDay, at: number) {
     }
     return;
   }
-  selectMiniWindowVisit(flow.window, at, first);
+  selectLearningVisit(flow, at, first);
+}
+
+function selectLearningVisit(flow: MiniFlow, at: number, added?: MiniWord, requestId?: string) {
+  // A string of familiar clicks must not keep jumping past the older six members.
+  // Existing groups retain the old next-card order for pending client actions.
+  const preferred = flow.groupAdmission === 'sliding' ? undefined : added;
+  selectMiniWindowVisit(flow.window, at, preferred, requestId, remainingGroupSlots(flow));
 }
 
 export function resumeMiniFlow(
@@ -225,26 +249,21 @@ export function resumeMiniFlow(
     0,
     (options.completedToday ?? 0) - miniFlowCompletedToday(flow, at, timezone),
   );
+  // A completed legacy group can carry members into extra practice.
+  // Grow the window at that boundary without disturbing an active visit.
+  if (flow.goalReached && !flow.window.visit && !flow.groupWords.length && !day.learning) {
+    flow.window.size = miniDefaultWindowSize;
+    flow.groupAdmission = 'sliding';
+  }
   flow.goalReached = remainingFlow(flow) === 0;
   const known = new Set(flow.candidates.map(key));
-  const needed =
-    remainingFlow(flow) +
-    5 -
-    (flow.candidates.length - flow.candidateIndex) -
-    flow.window.members.length -
-    flow.groupWords.length;
+  let needed = remainingFlow(flow) + flow.window.size - availableGroupWords(flow);
   for (const word of candidates) {
-    if (
-      flow.candidates.length -
-        flow.candidateIndex +
-        flow.window.members.length +
-        flow.groupWords.length >=
-      remainingFlow(flow) + 5
-    )
-      break;
-    if (needed > 0 && !known.has(key(word)) && !day.reviewWords.some((item) => same(item, word))) {
+    if (needed <= 0) break;
+    if (!known.has(key(word)) && !day.reviewWords.some((item) => same(item, word))) {
       flow.candidates.push(word);
       known.add(key(word));
+      needed -= 1;
     }
   }
   if (flow.goalReached) {
@@ -258,6 +277,8 @@ export function resumeMiniFlow(
         ? Math.min(flow.groupSize, remainingFlow(flow))
         : remainingFlow(flow),
     );
+    if (flow.groupAdmission === 'sliding')
+      flow.groupTarget = Math.min(flow.groupTarget, availableGroupWords(flow));
     if (day.phase === 'review') return;
     if (
       flow.groupWords.length >= flow.groupTarget &&
@@ -287,8 +308,32 @@ function freezeMiniFlowGroup(day: MiniDay, at: number, seed?: string) {
 }
 
 export function miniPreparationWords(day: MiniDay): MiniWord[] {
-  return day.flow ? day.flow.candidates : day.learningWords;
+  const flow = day.flow;
+  if (!flow) return day.learningWords;
+  if (day.phase === 'finished' || flow.goalReached || flow.groupTarget === 0) return [];
+  if (day.learning) return flow.groupWords;
+  // Before admission (while reviewing), the first candidates fill the window.
+  // Once it is full, each remaining pass except the last can admit one more word.
+  const visit = flow.window.visit?.word;
+  const members = flow.window.members.map((item) => item.word);
+  const windowWords = visit ? [visit, ...members.filter((word) => !same(word, visit))] : members;
+  const remaining = Math.max(0, flow.groupTarget - flow.groupWords.length);
+  const capacity = flow.groupAdmission === 'fixed' ? 0 : flow.window.size - 1;
+  const admissions =
+    flow.groupAdmission === undefined && members.length
+      ? Math.max(0, remaining - 1)
+      : Math.max(0, remaining + capacity - members.length);
+  const next = flow.candidates.slice(flow.candidateIndex, flow.candidateIndex + admissions);
+  const targets = [...flow.groupWords, ...windowWords, ...next];
+  return flow.groupAdmission === 'fixed' ? targets.slice(0, flow.groupTarget) : targets;
 }
+export function miniGroupExampleWords(day: MiniDay): MiniWord[] {
+  const words = miniPreparationWords(day);
+  return day.flow && day.flow.groupAdmission === undefined
+    ? words.slice(0, day.flow.groupTarget)
+    : words;
+}
+
 export function miniWritingWords(day: MiniDay): MiniWord[] {
   return day.flow ? day.flow.translationWords : [...day.reviewWords, ...day.learningWords];
 }
@@ -309,16 +354,7 @@ export function miniWritingPreparation(day: MiniDay) {
       prompts: (day.writingPrompts ?? []).filter((item) => keys.has(key(item.sentence.word))),
     };
   }
-  // Four of the five window members may still be learning when the group fills.
-  // Include only candidates that can actually pass before the last slot closes.
-  const remainingAdmissions = Math.max(0, flow.groupTarget - flow.groupWords.length - 1);
-  const eligible = new Set(
-    [
-      ...flow.groupWords,
-      ...flow.window.members.map((member) => member.word),
-      ...flow.candidates.slice(flow.candidateIndex, flow.candidateIndex + remainingAdmissions),
-    ].map(key),
-  );
+  const eligible = new Set(miniPreparationWords(day).map(key));
   const words = flow.candidates.filter((word) => eligible.has(key(word)));
   const directions: MiniDay['directions'] = words.map((_, i) =>
     (flow.translationWords.length + i) % 2 === 0 ? 'englishToChinese' : 'chineseToEnglish',
@@ -456,8 +492,8 @@ export function applyMiniWindowAction(
       freezeMiniFlowGroup(day, at, requestId);
       return;
     }
-    selectMiniWindowVisit(window, at, added, requestId);
-  } else selectMiniWindowVisit(window, at, undefined, requestId);
+    selectLearningVisit(flow, at, added, requestId);
+  } else selectLearningVisit(flow, at, undefined, requestId);
 }
 
 export function skipMiniFlowTranslation(day: MiniDay, groupId: string, at: number) {
@@ -512,14 +548,20 @@ export function finishMiniFlowGroup(day: MiniDay, at: number, translationSkipped
   });
   flow.groupId = randomUUID();
   flow.groupIndex += 1;
+  flow.groupAdmission = 'sliding';
+  flow.window.size = miniDefaultWindowSize;
   flow.groupStartedAt = at;
   flow.groupWords = [];
   delete flow.extraGroupTarget;
-  flow.groupTarget = Math.min(flow.groupSize, remainingFlow(flow));
+  flow.groupTarget = Math.min(flow.groupSize, remainingFlow(flow), availableGroupWords(flow));
   delete day.learning;
   delete day.learningFinishedAt;
   flow.goalReached = remainingFlow(flow) === 0;
-  if (flow.goalReached && flow.window.members.length === 0) {
+  if (
+    flow.goalReached &&
+    flow.window.members.length === 0 &&
+    flow.candidateIndex === flow.candidates.length
+  ) {
     day.phase = 'finished';
     day.finishedAt = at;
   } else beginMiniFlowLearning(day, at);

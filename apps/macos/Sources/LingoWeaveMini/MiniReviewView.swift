@@ -67,7 +67,7 @@ struct MiniReviewView: View {
             if let word = displayed.currentWord { spelling(for: word, viewportHeight: viewportHeight) }
         case .finished:
             VStack(spacing: 12) {
-                Text(displayed.spellingSkips?.isEmpty == false ? "Round complete" : finishTitle).font(.headline)
+                Text(finishTitle).font(.headline)
                 if let finishStatus { Text(finishStatus).font(.caption).foregroundStyle(.secondary) }
                 HStack(spacing: 8) {
                     if let onSkipTranslation {
@@ -136,25 +136,21 @@ struct MiniReviewView: View {
     private func spelling(for word: MiniWord, viewportHeight: CGFloat) -> some View {
         let correcting = displayed.spellingState == .correcting
         let accepted = displayed.spellingState == .readyToAdvance
-        let skipped = displayed.spellingState == .skipped
         let draft = commands?.draft ?? $session.spellingDraft
-        let showingReference = skipped || (correcting
+        let showingReference = correcting
             && hiddenSpellingReferenceAt != displayed.spellingAttempts.count
-            && displayed.lastSpellingAttempt?.answer == draft.wrappedValue)
-        let edits = Binding<String>(get: { correcting && showingReference ? "" : draft.wrappedValue }, set: { value in
+            && displayed.lastSpellingAttempt?.answer == draft.wrappedValue
+        let edits = Binding<String>(get: { showingReference ? "" : draft.wrappedValue }, set: { value in
             if correcting { hiddenSpellingReferenceAt = displayed.spellingAttempts.count }
             draft.wrappedValue = value
         })
         return MiniSpellingCard(word: word, viewportHeight: viewportHeight, accepted: accepted,
-                                skipped: skipped, showingReference: showingReference,
+                                showingReference: showingReference,
                                 underlineError: displayed.lastSpellingAttempt?.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
                                 advanceSpelling: advanceSpelling) {
-            ReviewAnswerField(text: edits, selectOnFocus: correcting && showingReference,
-                              onSubmit: submitSpelling, accepted: accepted, incorrect: showingReference,
-                              inputLocked: skipped, beganComposition: {
-                if correcting && showingReference {
-                    edits.wrappedValue = ""
-                }
+            ReviewAnswerField(text: edits, selectOnFocus: showingReference, onSubmit: submitSpelling,
+                              accepted: accepted, incorrect: showingReference, beganComposition: {
+                if showingReference { edits.wrappedValue = "" }
             })
         }
         .onChange(of: draft.wrappedValue) { _, current in
@@ -166,7 +162,7 @@ struct MiniReviewView: View {
 
     /// Returns true when the rejected answer should stay selected for editing.
     private func submitSpelling(_ answer: String) -> Bool {
-        if displayed.spellingState == .readyToAdvance || displayed.spellingState == .skipped {
+        if displayed.spellingState == .readyToAdvance {
             advanceSpelling()
             return false
         }
@@ -327,7 +323,6 @@ struct MiniSpellingCard<Answer: View>: View {
     let word: MiniWord
     let viewportHeight: CGFloat
     let accepted: Bool
-    let skipped: Bool
     let showingReference: Bool
     let underlineError: Bool
     let advanceSpelling: () -> Void
@@ -360,7 +355,7 @@ struct MiniSpellingCard<Answer: View>: View {
             .frame(minHeight: (viewportHeight + fieldHeight) / 2, alignment: .bottom)
 
             VStack(spacing: 6) {
-                if accepted || skipped {
+                if accepted {
                     MiniStudyIconButton(title: "下一词", systemImage: "arrow.right", prominent: true, action: advanceSpelling)
                         .keyboardShortcut(.defaultAction)
                         .font(.caption)
@@ -380,7 +375,7 @@ struct MiniSpellingCard<Answer: View>: View {
                     .accessibilityIdentifier("reviewExpectedSpelling")
                 }
             }
-            // Keep the scrollable extent stable even when both a button and a reference appear.
+            // Reserve the same space for a reference and for the Next button.
             .frame(height: 46, alignment: .top)
         }
     }
@@ -424,7 +419,6 @@ struct ReviewAnswerField: NSViewRepresentable {
     let onSubmit: (String) -> Bool
     var accepted = false
     var incorrect = false
-    var inputLocked = false
     var focusRequest = 0
     var beganComposition: () -> Void = {}
     @Environment(\.isEnabled) private var isEnabled
@@ -506,7 +500,7 @@ struct ReviewAnswerField: NSViewRepresentable {
                 owner.beganComposition()
                 return
             }
-            if owner.accepted || owner.inputLocked { editor.string = owner.text }
+            if owner.accepted { editor.string = owner.text }
             else { owner.text = editor.string }
         }
 

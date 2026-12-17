@@ -44,7 +44,7 @@ const words: MiniWord[] = Array.from({ length: 70 }, (_, index) => ({
   meaning: `义项${index}`,
   phonetic: '',
 }));
-function fixture(goal = 10, groupSize = 5, deck = words) {
+function fixture(goal = 10, groupSize = 5, deck = words, legacyAdmission?: 'original' | 'fixed') {
   const state = miniSnapshotSchema.parse({
     schemaVersion: 1,
     revision: 0,
@@ -76,17 +76,35 @@ function fixture(goal = 10, groupSize = 5, deck = words) {
       flow: { dailyNewGoal: goal, groupSize, completedToday: 0 },
     },
   );
+  if (legacyAdmission) {
+    const flow = day().flow!;
+    if (legacyAdmission === 'original') {
+      flow.window.size = 5;
+      flow.candidates.splice(flow.dailyNewGoal + flow.window.size);
+      delete flow.groupAdmission;
+    } else flow.groupAdmission = 'fixed';
+    const initial =
+      legacyAdmission === 'original' ? flow.window.size : Math.min(groupSize, flow.window.size);
+    flow.window.members.splice(initial);
+    day().learningWords.splice(initial);
+    flow.candidateIndex = day().learningWords.length;
+  }
   state.planning.activeDayId = day().id;
   const ctx = () => ({ target: 'daily' as const, dayId: day().id });
-  const materialWords = miniPreparationWords(day());
-  for (let index = 0; index < materialWords.length; index += 5)
-    act({
-      ...ctx(),
-      type: 'add_sentences',
-      sentences: materialWords
-        .slice(index, index + 5)
-        .map((word) => ({ word, english: `Here is ${word.spelling}.`, chinese: '例句。' })),
-    });
+  const prepare = () => {
+    const materialWords = miniPreparationWords(day()).filter(
+      (word) => !day().sentences.some((s) => s.word.spelling === word.spelling),
+    );
+    for (let index = 0; index < materialWords.length; index += 5)
+      act({
+        ...ctx(),
+        type: 'add_sentences',
+        sentences: materialWords
+          .slice(index, index + 5)
+          .map((word) => ({ word, english: `Here is ${word.spelling}.`, chinese: '例句。' })),
+      });
+  };
+  prepare();
   const visit = () => {
     const value = currentMiniWindow(day())?.visit;
     assert.ok(value);
@@ -107,6 +125,7 @@ function fixture(goal = 10, groupSize = 5, deck = words) {
     }
   };
   const finishMemory = () => {
+    prepare();
     for (let i = 0; i < 1000 && currentMiniWindow(day())?.visit; i++) memory();
     assert.equal(currentMiniWindow(day())?.visit, undefined);
   };
@@ -195,8 +214,9 @@ function fixture(goal = 10, groupSize = 5, deck = words) {
   };
 }
 
-test('v2 interleaves per-word stages, services the unseen fifth word, and waits for confirmation', () => {
-  const f = fixture();
+test('a seven-word window allows recall after three other words and still serves unseen cards', () => {
+  const f = fixture(10, 10);
+  assert.deepEqual(f.day().learningWords, words.slice(0, 7));
   const shown = [];
   for (let i = 0; i < 4; i++) {
     shown.push(f.visit().word.spelling);
@@ -219,11 +239,19 @@ test('v2 interleaves per-word stages, services the unseen fifth word, and waits 
     f.day().flow?.window.members.find((item) => item.word.spelling === 'word0')?.stage,
     0,
   );
-  assert.equal(f.day().learningWords.length, 5);
+  assert.equal(f.day().learningWords.length, 7);
+  for (let i = 0; i < 5; i++) f.memory();
+  assert.deepEqual(
+    f
+      .day()
+      .flow?.window.events.filter((event) => event.stage === 0)
+      .map((event) => event.word),
+    words.slice(0, 7),
+  );
 });
 
-test('window input identity names its next card; correction, admission and first spelling match the native trace', () => {
-  const f = fixture(10, 5);
+test('persisted sliding groups keep their original visit identities, next cards and spelling order', () => {
+  const f = fixture(10, 5, words, 'original');
   for (let i = 0; i < 4; i++) {
     const id = randomUUID();
     assert.equal(f.visit().word.spelling, `word${i}`);
@@ -287,42 +315,56 @@ test('familiarity applies only to the open initial new-word card before a choice
   assert.ok(f.day().flow?.window.events.every((event) => event.selfReportedFamiliar === undefined));
 });
 
-test('v2 five permanently weak words never free a slot or admit an outside word', () => {
-  const f = fixture();
+test('seven permanently weak words never free a slot or admit an outside word', () => {
+  const f = fixture(10, 10);
   for (let i = 0; i < 40; i++) f.memory(false);
-  assert.equal(f.day().learningWords.length, 5);
-  assert.equal(f.day().flow?.candidateIndex, 5);
+  assert.deepEqual(f.day().learningWords, words.slice(0, 7));
+  assert.equal(f.day().flow?.candidateIndex, 7);
   assert.equal(f.day().flow?.groupWords.length, 0);
   assert.ok(f.day().flow?.window.members.every((member) => member.stage === 0));
 });
 
-test('v2 prepares reserves separately, frees a slot only after stage2 confirmation, freezes groups', () => {
-  const f = fixture(10, 2);
-  assert.equal(miniPreparationWords(f.day()).length, 15);
-  assert.equal(f.day().learningWords.length, 5);
-  assert.equal(f.day().learning, undefined);
-  let completed = false;
-  for (let i = 0; i < 30; i++) {
-    if (f.visit().stage === 2) {
-      const prior = f.day().learningWords.length;
-      f.memory();
-      assert.equal(f.day().learningWords.length, prior + 1);
-      assert.equal(f.visit().stage, 0);
-      assert.equal(f.visit().word.spelling, 'word5');
-      completed = true;
-      break;
-    }
-    f.memory();
+test('a saved fixed group never admits or prepares words beyond its assigned twenty', () => {
+  const f = fixture(50, 20, words, 'fixed');
+  const targets = miniPreparationWords(f.day());
+  assert.deepEqual(targets, words.slice(0, 20));
+  for (let index = 0; index < 20; index++) {
+    assert.equal(f.day().flow?.window.members.length, Math.min(7, 20 - index));
+    const { word, id } = f.visit();
+    f.act({ ...f.ctx(), type: 'window_familiar', session: 'learning', word, visitId: id });
+    assert.equal(f.day().sentences.length, 20);
+    assert.deepEqual(
+      new Set(miniPreparationWords(f.day()).map((w) => w.spelling)),
+      new Set(targets.map((w) => w.spelling)),
+    );
   }
-  assert.ok(completed);
-  f.finishMemory();
-  assert.equal(f.day().learning?.words.length, 2);
-  assert.equal(f.day().flow?.window.members.length, 4);
-  assert.equal(miniWritingWords(f.day()).length, 2);
+  assert.equal(f.day().learning?.words.length, 20);
+  assert.equal(f.day().flow?.window.members.length, 0);
+  assert.equal(f.day().flow?.candidateIndex, 20);
   assert.equal(f.day().flow?.completed.length, 0);
 });
 
-test('v2 spelling retries only the immediately preceding first failures, pauses on green and third failure', () => {
+test('a resized fixed group keeps its remaining slots and the next group expands to seven', () => {
+  const f = fixture(10, 5, words, 'fixed');
+  resumeMiniFlow(f.day(), { dailyNewGoal: 10, groupSize: 1 }, f.now, timezone);
+  const flow = f.day().flow!;
+  assert.equal(flow.window.members.length, 5);
+  const first = f.visit().word;
+  f.finishMemory();
+  assert.deepEqual(flow.groupWords, [first]);
+  assert.deepEqual(
+    flow.window.members.map((m) => m.word),
+    words.slice(1, 5),
+  );
+  f.finishSpelling();
+  f.act({ ...f.ctx(), type: 'skip_group_translation', groupId: flow.groupId });
+  assert.equal(flow.groupAdmission, 'sliding');
+  assert.deepEqual(miniPreparationWords(f.day()), words.slice(1, 8));
+  f.finishMemory();
+  assert.deepEqual(flow.groupWords, [words[1]]);
+});
+
+test('spelling retries only first failures until every word passes, including beyond round four', () => {
   const f = fixture(3, 3);
   f.finishMemory();
   const session = f.day().learning;
@@ -363,14 +405,28 @@ test('v2 spelling retries only the immediately preceding first failures, pauses 
     session.queue.map((word) => word.spelling),
     [c.spelling],
   );
-  f.spell('');
-  assert.equal(session.spellingState, 'skipped');
-  assert.equal(session.phase, 'spelling');
-  assert.equal(session.spellingAttempts.at(-1)?.answer, '');
-  assert.throws(() => f.spell(c.spelling));
+  for (let round = 3; round <= 6; round++) {
+    f.spell('');
+    assert.equal(session.spellingState, 'correcting');
+    assert.equal(session.phase, 'spelling');
+    assert.equal(session.spellingAttempts.at(-1)?.answer, '');
+    assert.equal(session.spellingAttempts.at(-1)?.encounter, round);
+    assert.throws(() => f.advanceSpell());
+    assert.throws(() => f.act({ ...f.ctx(), type: 'complete_learning' }));
+    f.spell('still-wrong');
+    assert.throws(() => f.advanceSpell());
+    f.spell(c.spelling);
+    assert.equal(session.spellingState, 'readyToAdvance');
+    f.advanceSpell();
+    assert.deepEqual(session.queue, [c]);
+    assert.equal(session.spellingState, 'awaitingFirst');
+    assert.equal(session.spellingDraft, '');
+  }
+  f.spell(c.spelling);
+  assert.equal(session.spellingAttempts.at(-1)?.encounter, 7);
   f.advanceSpell();
   assert.equal(session.phase, 'finished');
-  assert.equal(session.spellingSkips?.[0]?.round, 3);
+  assert.deepEqual(session.spellingSkips, []);
   assert.equal(
     session.spellingAttempts.filter((item) => item.word.spelling === b.spelling).length,
     1,
@@ -379,13 +435,15 @@ test('v2 spelling retries only the immediately preceding first failures, pauses 
   assert.equal(f.day().phase, 'translation');
 });
 
-test('v2 translation advances without feedback, preserves group spelling and keeps window tail across groups', () => {
+test('v2 translation advances without feedback, preserving six pending words for the next group', () => {
   const f = fixture(4, 2);
   f.finishMemory();
   f.finishSpelling();
   f.prepareWriting();
   f.act({ ...f.ctx(), type: 'complete_learning' });
-  const tail = structuredClone(f.day().flow?.window.members);
+  const carried = structuredClone(f.day().flow!.window.members);
+  assert.equal(carried.length, 6);
+  assert.equal(f.day().flow?.translationWords.length, 2);
   f.translate();
   assert.equal(f.day().translationIndex, 1);
   assert.equal(f.day().flow?.completed.length, 1);
@@ -394,11 +452,8 @@ test('v2 translation advances without feedback, preserves group spelling and kee
   assert.equal(f.day().phase, 'learning');
   assert.equal(f.day().flow?.groups.length, 1);
   assert.equal(f.day().flow?.groups[0]?.spelling.phase, 'finished');
-  for (const member of tail ?? [])
-    assert.deepEqual(
-      f.day().flow?.window.members.find((item) => item.word.spelling === member.word.spelling),
-      member,
-    );
+  assert.deepEqual(f.day().flow?.window.members.slice(0, 6), carried);
+  assert.equal(f.day().flow?.window.members.length, 7);
   f.finishMemory();
   f.finishSpelling();
   f.prepareWriting();
@@ -408,7 +463,7 @@ test('v2 translation advances without feedback, preserves group spelling and kee
   assert.equal(f.day().flow?.goalReached, true);
   assert.equal(f.day().paused, true);
   assert.equal(f.day().flow?.completed.length, 4);
-  assert.ok((f.day().flow?.window.members.length ?? 0) > 0);
+  assert.equal(f.day().flow?.window.members.length, 6);
   assert.equal(f.day().flow?.groups.length, 2);
   const beforeTomorrow = structuredClone(f.day());
   assert.throws(() =>
@@ -418,7 +473,7 @@ test('v2 translation advances without feedback, preserves group spelling and kee
   validateMiniFacts(f.state);
 });
 
-test('v2 daily50/group20 completes 20,20,10 and leaves at most four uncounted tail words', () => {
+test('v2 daily50/group20 completes 20,20,10 without counting the six remaining members', () => {
   const f = fixture(50, 20);
   for (const count of [20, 20, 10]) {
     f.finishMemory();
@@ -433,8 +488,12 @@ test('v2 daily50/group20 completes 20,20,10 and leaves at most four uncounted ta
     [20, 20, 10],
   );
   assert.equal(f.day().flow?.completed.length, 50);
-  assert.equal(f.day().flow?.window.members.length, 4);
-  assert.equal(f.day().flow?.candidates.length, 55);
+  assert.equal(f.day().flow?.window.members.length, 6);
+  assert.equal(f.day().flow?.candidateIndex, 56);
+  const completed = new Set(f.day().flow!.completed.map((item) => item.word.spelling));
+  assert.equal(completed.size, 50);
+  assert.ok(f.day().flow!.window.members.every((item) => !completed.has(item.word.spelling)));
+  assert.deepEqual(f.day().flow?.candidates, words.slice(0, 57));
 });
 
 test('v2 review failures enter card relearning with no new-word admissions and three-round spelling', () => {
@@ -527,6 +586,10 @@ test('v2 review failures enter card relearning with no new-word admissions and t
   }
   assert.deepEqual(day.review?.relearningWords, reviewed.slice(2));
   assert.ok(day.review?.relearning?.visit);
+  assert.deepEqual(
+    day.review.relearning.members.map((member) => member.word),
+    reviewed.slice(2),
+  );
   const reviewVisit = day.review.relearning.visit;
   assert.throws(() =>
     act({
@@ -626,10 +689,14 @@ test('v2 unfinished admitted words are excluded from legacy ten-minute probe sch
   );
 });
 
-test('v2 validation rejects fabricated completion or a removed weak window member', () => {
-  const f = fixture();
+test('v2 validation rejects an overfilled window, a removed weak member or fabricated completion', () => {
+  const f = fixture(10, 10);
   const damaged = structuredClone(f.state);
-  damaged.ledger.days[0]?.flow?.window.members.pop();
+  const window = damaged.ledger.days[0]!.flow!.window;
+  window.size = 5;
+  assert.equal(miniSnapshotSchema.safeParse(damaged).success, false);
+  window.size = 7;
+  window.members.pop();
   assert.throws(() => validateMiniFacts(damaged));
   const removed = f.day().flow?.window.visit;
   assert.ok(removed);
@@ -660,6 +727,9 @@ test('v2 pauses preserve the exact unconfirmed card and reject stale visits afte
 
 test('v2 a depleted small book finishes a short group without waiting for nonexistent candidates', () => {
   const f = fixture(20, 20, words.slice(0, 1));
+  assert.equal(f.day().flow?.groupTarget, 1);
+  resumeMiniFlow(f.day(), { dailyNewGoal: 20, groupSize: 20 }, f.now, timezone);
+  assert.equal(f.day().flow?.groupTarget, 1);
   f.finishMemory();
   assert.equal(f.day().learning?.words.length, 1);
   f.finishSpelling();
@@ -753,7 +823,7 @@ test('v2 teaching history keeps old group spelling identities, visits and confir
 
 test('v2 preparation words are queryable without invented study activity and can reuse a saved focus', () => {
   const f = fixture();
-  const reserve = f.day().flow?.candidates[6];
+  const reserve = f.day().flow?.candidates[7];
   assert.ok(reserve);
   const before = miniAIContext(f.state, { timezone }, f.now).summary;
   assert.equal(

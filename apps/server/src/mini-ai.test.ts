@@ -734,6 +734,105 @@ test('preparation executes context and real commits, with stable retries and no 
   assert.equal(data.day().sentences.length, 1);
 });
 
+test('a retry sees base examples filled after opening without waiting for a model turn', async (t) => {
+  const data = fixture(t, [apple, book]);
+  data.act({
+    type: 'begin',
+    target: 'daily',
+    deck: [apple, book],
+    timezone,
+    flowVersion: 'sliding-window-v2',
+  });
+  const day = data.day();
+  assert.deepEqual(day.sentences, []);
+  data.study.setExampleProvider((word) => ({ base: example(word) }));
+  const job = data.service.start(
+    startInput({ kind: 'prepare', dayId: day.id, groupId: day.flow?.groupId, message: undefined }),
+  );
+  assert.equal((await settled(data, job.id)).status, 'completed');
+  assert.equal(data.runtime.calls.length, 0);
+  assert.deepEqual(data.day().sentences, [example(apple), example(book)]);
+  assert.deepEqual(data.day().flow?.window, day.flow?.window);
+  assert.equal(data.study.snapshot().scheduling.flow.events.length, 0);
+});
+
+test('a sliding group uses one model turn and one atomic receipt including the last six candidates', async (t) => {
+  const deck = Array.from({ length: 60 }, (_, i) => ({
+    spelling: 'word' + i,
+    meaning: '词义' + i,
+    phonetic: '',
+  }));
+  for (const [target, cached] of [
+    [20, 0],
+    [20, 4],
+    [50, 0],
+  ] as const) {
+    const data = fixture(t, deck);
+    data.act({
+      type: 'set_long_term_plan',
+      target: 'daily',
+      plan: {
+        ...data.study.snapshot().planning.longTerm,
+        dailyNewGoal: target,
+        groupSize: target,
+      },
+    });
+    data.act({ type: 'begin', target: 'daily', deck, timezone, flowVersion: 'sliding-window-v2' });
+    const day = data.day();
+    const targets = miniPreparationWords(day);
+    assert.deepEqual(targets, deck.slice(0, target + 6));
+    const cachedSentences = targets.slice(0, cached).map(example);
+    if (cached)
+      data.act({
+        type: 'add_sentences',
+        target: 'daily',
+        dayId: day.id,
+        sentences: cachedSentences,
+      });
+    let saved = false;
+    data.runtime.behavior = async (options) => {
+      assert.deepEqual(options.tools, ['learning_commit']);
+      const payload = z
+        .object({
+          missingWords: z.array(miniWordSchema),
+          dayId: z.string(),
+          requestId: z.uuid(),
+          revision: z.number(),
+          materials: z.object({ candidates: z.array(z.object({ word: miniWordSchema })) }),
+        })
+        .parse(JSON.parse(options.prompt!.split('\n').at(-1)!));
+      assert.deepEqual(payload.missingWords, targets.slice(cached));
+      assert.equal(payload.materials.candidates.length, target + 6 - cached);
+      const commit = (sentences: ReturnType<typeof example>[]) =>
+        data.tool(options, 'commit', {
+          requestId: payload.requestId,
+          expectedRevision: payload.revision,
+          action: { type: 'add_sentences', target: 'daily', dayId: payload.dayId, sentences },
+        });
+      const all = payload.missingWords.map(example);
+      assert.throws(() => commit(all.slice(0, 5)), hasCode('AI_EXAMPLES_INCOMPLETE'));
+      assert.deepEqual(data.day().sentences, cachedSentences);
+      data.act({ type: 'record_browse_views', target: 'daily', words: [targets[0]!] });
+      const receipt = commit(all);
+      assert.deepEqual(commit(all), receipt);
+      saved = true;
+    };
+    const job = data.service.start(
+      startInput({
+        kind: 'prepare',
+        dayId: day.id,
+        groupId: day.flow!.groupId,
+        message: undefined,
+      }),
+    );
+    assert.equal((await settled(data, job.id)).status, 'completed');
+    assert.ok(saved);
+    assert.equal(data.ai.job(job.id).receipts.length, 1);
+    assert.equal(data.runtime.calls.length, 1);
+    assert.deepEqual(data.day().sentences, targets.map(example));
+  }
+});
+
 test('AI tools require context and task authority, and cannot invent user learning facts', async (t) => {
   const data = fixture(t);
   data.begin();
@@ -745,15 +844,6 @@ test('AI tools require context and task authority, and cannot invent user learni
       expectedRevision: before.revision,
       action,
     });
-    assert.throws(
-      () =>
-        data.tool(
-          options,
-          'commit',
-          command({ type: 'add_sentences', target: 'daily', dayId, sentences: [example(apple)] }),
-        ),
-      hasCode('AI_CONTEXT_REQUIRED'),
-    );
     assert.throws(
       () => data.service.tool(options.jobId, 'wrong-token', 'context', {}),
       hasCode('AI_TASK_EXPIRED'),
@@ -908,6 +998,11 @@ test('a disconnected lesson retries only the missing targets and retires its old
   let runs = 0;
   data.runtime.behavior = async (options) => {
     runs += 1;
+    if (runs === 1) {
+      // A cached example is saved by another client before this turn reconnects.
+      data.act({ type: 'add_sentences', target: 'daily', dayId, sentences: [example(apple)] });
+      throw new CodexError('CODEX_DISCONNECTED', '连接中断');
+    }
     if (runs === 2) {
       assert.deepEqual(
         data.day().sentences.map((sentence) => sentence.word),
@@ -921,18 +1016,39 @@ test('a disconnected lesson retries only the missing targets and retires its old
       type: 'add_sentences',
       target: 'daily',
       dayId,
-      sentences: [example(runs === 1 ? apple : book)],
+      sentences: [example(book)],
     });
-    if (runs === 1) throw new CodexError('CODEX_DISCONNECTED', '连接中断');
   };
   const job = data.service.start(startInput({ kind: 'prepare', dayId, message: undefined }));
   assert.equal((await settled(data, job.id)).status, 'completed');
   assert.equal(runs, 2);
-  assert.equal(data.ai.job(job.id).receipts.length, 2);
+  assert.equal(data.ai.job(job.id).receipts.length, 1);
   assert.equal(data.day().sentences.length, 2);
 });
 
-test('lesson retries stop after three timeouts, leave recoverable work, and respect cancellation', async (t) => {
+test('a lesson reconnects once on a temporary login check error without splitting or duplicating examples', async (t) => {
+  const data = fixture(t, [apple, book]);
+  data.begin();
+  const dayId = data.day().id;
+  data.runtime.behavior = async (options) => {
+    assert.equal(options.retryAuthInJob, true);
+    if (data.runtime.calls.length === 1)
+      throw new CodexError('CODEX_AUTH_UNAVAILABLE', '暂时无法连接', -32603);
+    data.commit(options, {
+      type: 'add_sentences',
+      target: 'daily',
+      dayId,
+      sentences: [example(apple), example(book)],
+    });
+  };
+  const job = data.service.start(startInput({ kind: 'prepare', dayId, message: undefined }));
+  assert.equal((await settled(data, job.id)).status, 'completed');
+  assert.equal(data.runtime.calls.length, 2);
+  assert.equal(data.ai.job(job.id).receipts.length, 1);
+  assert.deepEqual(data.day().sentences, [example(apple), example(book)]);
+});
+
+test('a lesson retries a timeout once, leaves recoverable work, and respects cancellation', async (t) => {
   const data = fixture(t);
   data.begin();
   const dayId = data.day().id;
@@ -941,14 +1057,14 @@ test('lesson retries stop after three timeouts, leave recoverable work, and resp
   };
   const job = data.service.start(startInput({ kind: 'prepare', dayId, message: undefined }));
   assert.equal((await settled(data, job.id)).status, 'failed');
-  assert.equal(data.runtime.calls.length, 4);
+  assert.equal(data.runtime.calls.length, 2);
   assert.deepEqual(data.day().sentences, []);
   data.service.retry({ requestId: randomUUID(), jobId: job.id });
   await setImmediate();
   assert.match(data.ai.job(job.id).progress, /自动重试/);
   data.service.cancel({ requestId: randomUUID(), jobId: job.id });
   assert.equal((await settled(data, job.id)).status, 'cancelled');
-  assert.equal(data.runtime.calls.length, 5);
+  assert.equal(data.runtime.calls.length, 3);
   data.runtime.behavior = async (options) => {
     data.commit(options, {
       type: 'add_sentences',
@@ -959,12 +1075,18 @@ test('lesson retries stop after three timeouts, leave recoverable work, and resp
   };
   data.service.retry({ requestId: randomUUID(), jobId: job.id });
   assert.equal((await settled(data, job.id)).status, 'completed');
-  assert.equal(data.runtime.calls.length, 6);
+  assert.equal(data.runtime.calls.length, 4);
 });
 
 test('a configuration failure waits for explicit repair without repeating the model request', async (t) => {
   const data = fixture(t);
   data.begin();
+  let statusCalls = 0;
+  const status = data.runtime.status.bind(data.runtime);
+  data.runtime.status = () => {
+    statusCalls++;
+    return status();
+  };
   data.runtime.behavior = async () => {
     throw new CodexError('CODEX_LOGIN_REQUIRED', '需要登录');
   };
@@ -972,6 +1094,7 @@ test('a configuration failure waits for explicit repair without repeating the mo
     startInput({ kind: 'prepare', dayId: data.day().id, message: undefined }),
   );
   assert.equal((await settled(data, job.id)).status, 'failed');
+  assert.equal(statusCalls, 0);
   assert.equal(data.runtime.calls.length, 1);
 });
 
@@ -1298,7 +1421,7 @@ test(
 );
 
 test(
-  'actual stdio MCP reads task-scoped HTTP context and publishes with a durable receipt',
+  'actual stdio MCP accepts the assigned examples in one call and replays the durable receipt',
   { timeout: 15000 },
   async (t) => {
     const study = new MiniStore(':memory:', { now, timezone });
@@ -1318,9 +1441,6 @@ test(
     t.after(() => app.close());
     const address = await app.listen({ host: '127.0.0.1', port: 0 });
     service.setBaseUrl(address);
-    const textResult = z.object({
-      content: z.array(z.object({ type: z.literal('text'), text: z.string() })).min(1),
-    });
     runtime.behavior = async (options) => {
       const client = new Client({ name: 'mini-ai-regression', version: '1.0.0' });
       const transport = new StdioClientTransport({
@@ -1331,23 +1451,21 @@ test(
       });
       try {
         await client.connect(transport);
-        assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).sort(), [
-          'learning_commit',
-          'learning_get_context',
-          'learning_get_history',
-          'learning_get_word',
-        ]);
-        const contextResult = await client.callTool({
-          name: 'learning_get_context',
-          arguments: {},
-        });
-        assert.notEqual(contextResult.isError, true);
-        const text = textResult.parse(contextResult).content[0]?.text;
-        assert.ok(text);
-        const context = contextSchema.parse(JSON.parse(text));
+        assert.deepEqual(
+          (await client.listTools()).tools.map((tool) => tool.name),
+          ['learning_commit'],
+        );
+        const task = z
+          .object({
+            requestId: z.uuid(),
+            revision: z.number(),
+            missingWords: z.array(miniWordSchema),
+          })
+          .parse(JSON.parse(options.prompt!.split('\n').at(-1)!));
+        assert.deepEqual(task.missingWords, [apple]);
         const input = {
-          requestId: randomUUID(),
-          expectedRevision: context.revision,
+          requestId: task.requestId,
+          expectedRevision: task.revision,
           action: {
             type: 'add_sentences',
             target: 'daily',
@@ -1361,16 +1479,6 @@ test(
           (await client.callTool({ name: 'learning_commit', arguments: input })).content,
           publication.content,
         );
-        const history = await client.callTool({
-          name: 'learning_get_history',
-          arguments: { limit: 5 },
-        });
-        assert.notEqual(history.isError, true);
-        const word = await client.callTool({
-          name: 'learning_get_word',
-          arguments: { word: apple },
-        });
-        assert.notEqual(word.isError, true);
         const foreign = await app.inject({
           method: 'POST',
           url: `/api/internal/mini-ai/${options.jobId}`,
@@ -1533,7 +1641,7 @@ test('restart and clear include tasks older than the fifty-task UI snapshot', as
   assert.deepEqual(ai.messages('old'), []);
 });
 
-test('v2 preparation covers reserves and later groups receive only their missing independent writing prompts', async (t) => {
+test('v2 preparation reuses sliding candidates and later groups receive only their missing independent writing prompts', async (t) => {
   const deck = [
     apple,
     book,
@@ -1558,21 +1666,30 @@ test('v2 preparation covers reserves and later groups receive only their missing
   });
   data.act({ type: 'begin', target: 'daily', timezone, deck, flowVersion: 'sliding-window-v2' });
   const target = { target: 'daily' as const, dayId: data.day().id };
-  assert.equal(data.day().learningWords.length, 5);
-  assert.equal(miniPreparationWords(data.day()).length, 7);
+  assert.deepEqual(data.day().learningWords, deck);
+  assert.deepEqual(miniPreparationWords(data.day()), deck);
   let preparationCalls = 0;
   data.runtime.behavior = async (options) => {
     if (data.ai.input(options.jobId).kind === 'prepare') {
       const context = z
         .object({
           day: z.object({
-            preparationWords: z.array(z.unknown()),
-            activeWindowWords: z.array(z.unknown()),
+            preparationWords: z.array(miniWordSchema),
+            plannedPreparationWords: z.array(miniWordSchema),
+            activeWindowWords: z.array(miniWordSchema),
+            sentences: z.array(z.object({ word: miniWordSchema })),
           }),
         })
         .parse(data.tool(options, 'context'));
-      assert.equal(context.day.preparationWords.length, 7);
-      assert.equal(context.day.activeWindowWords.length, 5);
+      assert.deepEqual(context.day.preparationWords, deck);
+      assert.deepEqual(context.day.activeWindowWords, deck);
+      assert.deepEqual(context.day.plannedPreparationWords, deck);
+      assert.ok(
+        context.day.sentences.every((s) =>
+          context.day.preparationWords.some((w) => w.spelling === s.word.spelling),
+        ),
+      );
+      preparationCalls++;
       const missing = miniPreparationWords(data.day()).filter(
         (word) =>
           !data.day().sentences.some((sentence) => sentence.word.spelling === word.spelling),
@@ -1580,7 +1697,7 @@ test('v2 preparation covers reserves and later groups receive only their missing
       data.commit(options, {
         ...target,
         type: 'add_sentences',
-        sentences: (preparationCalls++ === 0 ? missing.slice(0, 5) : missing).map(example),
+        sentences: missing.map(example),
       });
     } else {
       const writing = miniWritingWords(data.day());
@@ -1609,23 +1726,40 @@ test('v2 preparation covers reserves and later groups receive only their missing
       });
     }
   };
-  const preparation = data.service.start(
-    startInput({ kind: 'prepare', dayId: target.dayId, message: undefined }),
-  );
+  const prepareGroup = () =>
+    data.service.start(
+      startInput({
+        kind: 'prepare',
+        dayId: target.dayId,
+        groupId: data.day().flow?.groupId,
+        message: undefined,
+      }),
+    );
+  const preparation = prepareGroup();
   assert.equal((await settled(data, preparation.id)).status, 'completed');
-  assert.equal(
-    preparationCalls,
-    2,
-    'automatic recovery fills the reserve material missing from the first turn',
-  );
+  assert.equal(preparationCalls, 1, 'one model turn prepares the complete group');
   assert.equal(data.day().sentences.length, 7);
-  assert.equal(
-    data.day().learningWords.length,
-    5,
-    'preparing reserves does not count them as introduced or learned',
-  );
+  assert.equal(data.day().flow?.groupTarget, 1);
   let previousPrompts = structuredClone(data.day().writingPrompts ?? []);
   for (let group = 0; group < 2; group++) {
+    if (group === 1) {
+      const next = prepareGroup();
+      assert.notEqual(next.groupId, preparation.groupId);
+      assert.notEqual(next.id, preparation.id);
+      assert.equal((await settled(data, next.id)).status, 'completed');
+      assert.throws(
+        () =>
+          data.service.start(
+            startInput({
+              kind: 'prepare',
+              dayId: target.dayId,
+              groupId: preparation.groupId,
+              message: undefined,
+            }),
+          ),
+        hasCode('AI_TARGET_EXPIRED'),
+      );
+    }
     for (let turn = 0; turn < 100; turn++) {
       const visit = currentMiniWindow(data.day())?.visit;
       if (!visit) break;
@@ -1662,11 +1796,8 @@ test('v2 preparation covers reserves and later groups receive only their missing
     data.act({ ...target, type: 'advance_translation', taskId: task.id });
   }
   assert.equal(data.day().flow?.completed.length, 2);
-  assert.equal(
-    data.runtime.calls.length,
-    4,
-    'two preparation attempts and one writing request per group',
-  );
+  assert.equal(preparationCalls, 1);
+  assert.equal(data.runtime.calls.length, 3, 'shared examples plus one writing turn per group');
 });
 
 const prefetchContext = z.object({
@@ -1814,7 +1945,7 @@ test('skipping translation blocks a new prefetch and stops an in-flight turn wit
     target: 'daily',
     plan: { ...data.study.snapshot().planning.longTerm, skipTranslation: true },
   });
-  data.service.cancelObsoleteWriting();
+  data.service.cancelObsoletePreparation();
   assert.equal((await settled(data, job.id)).status, 'cancelled');
   assert.equal(data.runtime.calls[1]?.signal.aborted, true);
   assert.equal(data.ai.job(job.id).stoppedByTranslationSetting, true);

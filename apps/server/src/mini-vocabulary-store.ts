@@ -161,6 +161,13 @@ export class MiniVocabularyStore {
     };
   }
 
+  // Invalidate background plans without rebuilding and shuffling the entire book on each poll.
+  get inputVersion() {
+    const local = z.number().parse(this.db.prepare('SELECT total_changes() AS n').get()?.n);
+    const external = z.number().parse(this.db.prepare('PRAGMA data_version').get()?.data_version);
+    return local + '/' + external;
+  }
+
   activeBookIndex() {
     // Plan previews are read after every card. Rebuild book membership only when vocabulary changes.
     const version = z

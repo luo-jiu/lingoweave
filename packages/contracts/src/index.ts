@@ -13,6 +13,7 @@ export * from './mini-phrases.js';
 export * from './mini-ai-selection.js';
 export * from './mini-ai.js';
 export * from './mini-audio.js';
+export * from './mini-examples.js';
 
 export const healthResponseSchema = z.object({
   status: z.literal('ok'),

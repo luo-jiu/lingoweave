@@ -17,7 +17,7 @@ import { z } from 'zod';
 import { LearningError } from './learning-store.js';
 import { MiniStore } from './mini-store.js';
 import { currentTranslation, swiftTime } from './mini-study.js';
-import { miniSenseId } from './mini-teaching.js';
+import { miniSenseId, validateMiniTeaching } from './mini-teaching.js';
 
 const timezone = 'Asia/Shanghai';
 const apple: MiniWord = { spelling: 'apple', meaning: '苹果', phonetic: '/ˈæpəl/' };
@@ -919,4 +919,39 @@ test('help after an incorrect first answer keeps that original fact unchanged ev
       }),
     hasCode('MINI_TEACHING_CONFLICT'),
   );
+});
+
+test('spelling help must match the exact pronunciation and the session of the attempt', (t) => {
+  const data = fixture(t);
+  data.begin();
+  data.learn();
+  const state = data.store.snapshot();
+  const day = state.ledger.days[0];
+  const attempt = day?.learning?.spellingAttempts[0];
+  assert.ok(day && attempt);
+  const alternate = { ...apple, phonetic: '/alternate/' };
+  day.reviewWords.push(alternate);
+  const exposure = {
+    id: randomUUID(),
+    target: 'daily' as const,
+    dayId: day.id,
+    session: 'learning' as const,
+    word: alternate,
+    kind: 'potentialHelp' as const,
+    source: 'audio' as const,
+    focusIds: [],
+    beforeAttemptCount: 0,
+    at: attempt.submittedAt,
+  };
+  state.teaching.exposures.push(exposure, {
+    ...exposure,
+    id: randomUUID(),
+    session: 'review',
+    word: apple,
+  });
+  validateMiniTeaching(state);
+  exposure.word = apple;
+  assert.throws(() => validateMiniTeaching(state), hasCode('MINI_TEACHING_CONFLICT'));
+  attempt.lastPotentialHelpAt = exposure.at;
+  validateMiniTeaching(state);
 });

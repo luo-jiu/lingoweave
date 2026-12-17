@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import {
   miniCommandSchema,
+  miniExampleControlSchema,
   miniImportSchema,
   miniPlanPreviewInputSchema,
   miniAiStartSchema,
@@ -24,6 +25,7 @@ import {
 } from '@lingoweave/contracts';
 import type { FastifyInstance } from 'fastify';
 import { LearningError } from './learning-store.js';
+import type { MiniExampleService } from './mini-example-service.js';
 import type { MiniStore } from './mini-store.js';
 import type { MiniAiService } from './mini-ai-service.js';
 import type { MiniAudioService } from './mini-audio-service.js';
@@ -40,6 +42,7 @@ export interface MiniRouteOptions {
   token: string;
   ai?: MiniAiService;
   audio?: MiniAudioService;
+  examples?: MiniExampleService;
   vocabulary?: MiniVocabularyStore;
   assessment?: MiniAssessmentService;
   dataDirectory?: string;
@@ -50,6 +53,7 @@ export function registerMiniRoutes(app: FastifyInstance, options: MiniRouteOptio
   const { store, token, ai, audio, vocabulary, assessment, dataDirectory, serviceLog } = options;
   if (token.length < 32) throw new Error('The mini API token must contain at least 32 characters.');
   app.addHook('onClose', async () => {
+    await options.examples?.close();
     if (assessment) await assessment.close();
     if (ai) await ai.close();
     if (audio) await audio.close();
@@ -143,6 +147,13 @@ export function registerMiniRoutes(app: FastifyInstance, options: MiniRouteOptio
       mini.post('/api/mini/ai/clear', async (request) =>
         ai.clear(miniAiClearSchema.parse(request.body)),
       );
+    }
+    const examples = options.examples;
+    if (examples) {
+      mini.get('/api/mini/examples/batch', async () => ({ job: examples.status() }));
+      mini.post('/api/mini/examples/batch', async (request) => ({
+        job: await examples.control(miniExampleControlSchema.parse(request.body)),
+      }));
     }
     if (audio) {
       mini.get('/api/mini/audio/runtime', async () => audio.status());
@@ -246,8 +257,15 @@ export function registerMiniRoutes(app: FastifyInstance, options: MiniRouteOptio
             'complete_learning',
           ].includes(command.action.type)
         )
-          ai?.cancelObsoleteWriting();
-        assessment?.wake();
+          ai?.cancelObsoletePreparation();
+        // Confirming a translation can enqueue a grade. Other card operations
+        // need no synchronous scan of the historical assessment outbox. The
+        // worker also polls it independently, including after a restart.
+        if (
+          command.action.type === 'advance_translation' ||
+          command.action.type === 'revise_translation'
+        )
+          assessment?.wake();
       } catch {
         request.log.error('Background assessment wake-up failed');
       }

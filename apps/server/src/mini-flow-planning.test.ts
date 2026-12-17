@@ -16,8 +16,12 @@ import { buildApp } from './app.js';
 import { LearningError } from './learning-store.js';
 import { MiniVocabularyStore } from './mini-vocabulary-store.js';
 import { MiniStore } from './mini-store.js';
+import { beginMiniFlowLearning } from './mini-flow.js';
+import { applyMiniPlannedAction } from './mini-planning.js';
 import {
+  nextFlowDay,
   observeMiniFlowScheduling,
+  recordFlowSchedule,
   repairMiniReviewPromptSchedules,
   validateMiniFlowScheduling,
 } from './mini-flow-scheduler.js';
@@ -84,11 +88,11 @@ async function fixture(t: TestContext, goal: number, size: number) {
     const missing = miniPreparationWords(day()).filter(
       (word) => !day().sentences.some((sentence) => sentence.word.spelling === word.spelling),
     );
-    for (let i = 0; i < missing.length; i += 5)
+    if (missing.length)
       act({
         ...context(),
         type: 'add_sentences',
-        sentences: missing.slice(i, i + 5).map((word) => ({
+        sentences: missing.map((word) => ({
           word,
           english: `This is ${word.spelling}.`,
           chinese: '这是学习例句。',
@@ -115,6 +119,7 @@ async function fixture(t: TestContext, goal: number, size: number) {
     }
   };
   const finishMemory = () => {
+    prepare();
     for (let i = 0; i < 1000 && currentMiniWindow(day())?.visit; i++) memory();
     assert.ok(day().learning);
   };
@@ -225,6 +230,28 @@ async function fixture(t: TestContext, goal: number, size: number) {
     setDate(value: string) {
       date = new Date(value);
     },
+    reopenWithFiveWordWindow(admission: 'unversioned' | 'fixed' = 'unversioned') {
+      const state = store.snapshot();
+      const current = state.ledger.days.find((day) => day.id === state.planning.activeDayId);
+      assert.ok(current?.flow);
+      const flow = current.flow;
+      flow.window.size = 5;
+      if (admission === 'unversioned') delete flow.groupAdmission;
+      else flow.groupAdmission = 'fixed';
+      if (!flow.goalReached) {
+        assert.equal(flow.window.events.length, 0);
+        flow.window.members.splice(5);
+        current.learningWords.splice(5);
+        flow.candidateIndex = current.learningWords.length;
+        flow.candidates.splice(flow.dailyNewGoal + 5);
+        beginMiniFlowLearning(current, flow.groupStartedAt);
+      }
+      store.close();
+      const db = new DatabaseSync(filename);
+      db.prepare('UPDATE mini_state SET body=? WHERE id=1').run(JSON.stringify(state));
+      db.close();
+      store = new MiniStore(filename, { timezone, now: () => date });
+    },
     reopen(oldGroupSize?: number) {
       if (oldGroupSize) {
         // Reconstruct the previous release: every due word had been assigned to this run
@@ -245,9 +272,41 @@ async function fixture(t: TestContext, goal: number, size: number) {
   };
 }
 
-test('writing prepared during memory survives restart and binds only to the words that enter group spelling', async (t) => {
+test('a saved fixed group keeps its five-word window until the next group starts with seven', async (t) => {
+  const f = await fixture(t, 16, 8);
+  f.begin();
+  f.reopenWithFiveWordWindow('fixed');
+  f.prepare();
+  f.memory();
+  const previous = f.day().flow!.window;
+  const prepared = miniPreparationWords(f.day());
+  assert.equal(previous.size, 5);
+  assert.deepEqual(
+    previous.members.map((member) => member.word),
+    words.slice(0, 5),
+  );
+  f.reopen();
+  f.begin();
+  assert.deepEqual(f.day().flow?.window, previous);
+  assert.deepEqual(miniPreparationWords(f.day()), prepared);
+  f.group();
+  const next = f.day().flow!.window;
+  assert.equal(next.size, 7);
+  assert.equal(next.gap, 3);
+  assert.deepEqual(
+    next.members.map((member) => member.word),
+    words.slice(8, 15),
+  );
+  assert.equal(f.day().flow?.groupAdmission, 'sliding');
+  assert.deepEqual(miniPreparationWords(f.day()), words.slice(8, 18));
+  f.reopen();
+  assert.deepEqual(f.day().flow?.window, next);
+});
+
+test('writing prepared in a legacy window survives restart and binds only to the words that enter group spelling', async (t) => {
   const f = await fixture(t, 3, 3);
   f.begin();
+  f.reopenWithFiveWordWindow();
   f.prepare();
   const pool = miniWritingPreparation(f.day());
   assert.equal(pool.words.length, 7);
@@ -346,9 +405,12 @@ test('self-reported familiarity releases a window slot once and still requires s
   f.reopen();
   assert.deepEqual(f.store.command(request), acknowledged);
   const second = f.visit();
-  assert.deepEqual(second.word, words[5]);
+  assert.deepEqual(second.word, words[1]);
   assert.deepEqual(f.day().flow?.groupWords, [first.word]);
-  assert.equal(f.day().flow?.window.members.length, 5);
+  assert.deepEqual(
+    f.day().flow?.window.members.map((m) => m.word),
+    words.slice(1, 8),
+  );
   const events = f.day().flow?.window.events;
   assert.equal(events?.length, 1);
   assert.deepEqual(
@@ -381,6 +443,105 @@ test('self-reported familiarity releases a window slot once and still requires s
   assert.equal(f.preview().completedNewCount, 2);
   f.setDate('2026-11-17T16:00:00Z');
   assert.equal(f.preview().dueCount, 2);
+});
+
+test('one slot left still rotates seven words, and only ten passes count after restart and extra practice', async (t) => {
+  const f = await fixture(t, 10, 20);
+  f.begin({ intent: 'learn' });
+  f.prepare();
+  assert.deepEqual(
+    f.day().sentences.map((s) => s.word),
+    words.slice(0, 16),
+  );
+  const familiar = () => {
+    const { word, id } = f.visit();
+    f.act({ ...f.context(), type: 'window_familiar', session: 'learning', word, visitId: id });
+  };
+  for (const word of words.slice(0, 9)) {
+    assert.deepEqual(f.visit().word, word);
+    familiar();
+  }
+  assert.equal(f.day().flow?.groupWords.length, 9);
+  assert.deepEqual(
+    f.day().flow?.window.members.map((m) => m.word),
+    words.slice(9, 16),
+  );
+  for (const word of words.slice(9, 13)) {
+    assert.deepEqual(f.visit().word, word);
+    f.memory();
+  }
+  assert.deepEqual(f.visit().word, words[9]);
+  assert.equal(f.visit().stage, 1);
+  f.memory(false);
+  const pending = f.day().flow?.window;
+  f.reopen();
+  f.begin({ intent: 'learn' });
+  assert.deepEqual(f.day().flow?.window, pending);
+  const last = f.visit().word;
+  assert.deepEqual(last, words[13]);
+  familiar();
+  const qualified = [...words.slice(0, 9), last];
+  assert.deepEqual(f.day().learning?.words, qualified);
+  assert.deepEqual(miniWritingWords(f.day()), qualified);
+  const carried = f.day().flow!.window.members;
+  assert.equal(carried.length, 6);
+  assert.ok(carried.some((member) => member.stage === 1));
+  assert.equal(f.preview().completedNewCount, 0);
+  f.finishSpelling();
+  f.act({ ...f.context(), type: 'skip_group_translation', groupId: f.day().flow!.groupId });
+  assert.equal(f.preview().completedNewCount, 10);
+  assert.deepEqual(
+    f.day().flow?.completed.map((item) => item.word),
+    qualified,
+  );
+  assert.equal(f.preview().extraGroupWordCount, 8);
+  f.reopen();
+  f.begin({ intent: 'learn', extraGroupForDate: f.preview().date });
+  assert.deepEqual(f.day().flow?.window.members.slice(0, 6), carried);
+  assert.equal(f.day().flow?.window.members.length, 7);
+  assert.equal(f.day().flow?.groupTarget, 8);
+  assert.equal(miniPreparationWords(f.day()).length, 8);
+  assert.equal(f.preview().completedNewCount, 10);
+  f.finishMemory();
+  f.finishSpelling();
+  f.act({ ...f.context(), type: 'skip_group_translation', groupId: f.day().flow!.groupId });
+  assert.equal(f.preview().completedNewCount, 18);
+  assert.equal(f.preview().canStartExtraGroup, false);
+  assert.equal(f.day().flow?.window.members.length, 0);
+});
+
+test('a maximum group can retain 56 writing drafts across restart and bind only the 50 passes', async (t) => {
+  const f = await fixture(t, 50, 50);
+  const deck = Array.from({ length: 60 }, (_, i) => ({
+    spelling: `entry${i}`,
+    meaning: `词义${i}`,
+    phonetic: '',
+  }));
+  f.begin({ deck });
+  f.prepare();
+  const pool = miniWritingPreparation(f.day());
+  assert.deepEqual(pool.words, deck.slice(0, 56));
+  const prompts = pool.words.map((word, index) => ({
+    id: randomUUID(),
+    sentence: { word, english: `Please use ${word.spelling} today.`, chinese: '请在今天使用它。' },
+    direction: pool.directions[index]!,
+    focusIds: [],
+  }));
+  for (let i = 0; i < prompts.length; i += 10)
+    f.act({ ...f.context(), type: 'publish_writing', prompts: prompts.slice(i, i + 10) });
+  f.reopen();
+  assert.equal(f.day().flow?.writingDrafts?.length, 56);
+  for (let i = 0; i < 50; i++) {
+    const { word, id } = f.visit();
+    f.act({ ...f.context(), type: 'window_familiar', session: 'learning', word, visitId: id });
+  }
+  const day = f.day();
+  assert.deepEqual(day.learning?.words, deck.slice(0, 50));
+  assert.deepEqual(
+    day.writingPrompts?.map((p) => p.sentence.word),
+    day.learning?.words,
+  );
+  assert.equal(day.flow?.writingDrafts, undefined);
 });
 
 test('v2 correct spelling can advance in the same command without discarding retry evidence', async (t) => {
@@ -432,6 +593,65 @@ test('v2 correct spelling can advance in the same command without discarding ret
   assert.equal(f.day().phase, 'learning');
 });
 
+test('an unconfirmed legacy skip reopens for correction and later practice is saved without extra weight', async (t) => {
+  const f = await fixture(t, 1, 1);
+  f.begin();
+  f.finishMemory();
+  const word = f.day().learning?.queue[0];
+  assert.ok(word);
+  const prompt = { ...f.context(), session: 'learning' as const, word };
+  const submit = (answer: string) =>
+    f.act({ ...prompt, type: 'submit_spelling', answer, advanceAfterCorrect: true });
+  for (let round = 1; round <= 3; round++) {
+    submit('miss');
+    if (round < 3) submit(word.spelling);
+  }
+  const saved = f.store.snapshot();
+  const session = saved.ledger.days.at(-1)?.learning;
+  const miss = session?.spellingAttempts.at(-1);
+  assert.ok(session && miss);
+  session.spellingState = 'skipped';
+  session.spellingSkips = [{ word, round: 3, at: miss.submittedAt }];
+  f.store.close();
+  const db = new DatabaseSync(f.filename);
+  db.prepare('UPDATE mini_state SET body=? WHERE id=1').run(JSON.stringify(saved));
+  db.close();
+  f.reopen();
+  const upgraded = f.store.snapshot();
+  assert.equal(upgraded.revision, saved.revision + 1);
+  assert.deepEqual(f.day().learning, { ...session, spellingState: 'correcting' });
+  assert.throws(() => f.act({ ...prompt, type: 'advance_spelling' }));
+  f.reopen();
+  assert.deepEqual(f.store.snapshot(), upgraded);
+  submit(word.spelling);
+  for (let round = 4; round <= 6; round++) {
+    submit('miss');
+    if (round === 5) f.reopen();
+    assert.equal(f.day().learning?.spellingState, 'correcting');
+    submit(word.spelling);
+    assert.equal(f.day().learning?.spellingDraft, '');
+    assert.equal(f.day().learning?.phase, 'spelling');
+  }
+  submit(word.spelling);
+  assert.equal(f.day().learning?.phase, 'finished');
+  assert.deepEqual(f.day().learning?.spellingSkips, session.spellingSkips);
+  f.startWriting();
+  f.translate();
+  const finished = f.store.snapshot();
+  const evidence = finished.assessmentSources[0]?.learningEvidence;
+  assert.ok(evidence);
+  assert.deepEqual(evidence.spellingAttempts, f.day().flow?.groups[0]?.spelling.spellingAttempts);
+  assert.deepEqual(
+    z
+      .object({ firstSpellingErrors: z.number(), weightedFirstSpellingErrors: z.number() })
+      .parse(evidence.evidenceCounts),
+    { firstSpellingErrors: 6, weightedFirstSpellingErrors: 4 },
+  );
+  f.reopen();
+  assert.deepEqual(f.store.snapshot(), finished);
+  assert.equal(f.preview().completedNewCount, 1);
+});
+
 test('v2 plans separate daily completion goal and group size from old first-view limits across two real SQLite groups', async (t) => {
   const f = await fixture(t, 4, 2);
   f.begin();
@@ -439,7 +659,7 @@ test('v2 plans separate daily completion goal and group size from old first-view
   assert.equal(f.preview().effective.dailyNewGoal, 4);
   assert.equal(f.preview().effective.groupSize, 2);
   assert.equal(f.day().flow?.groupTarget, 2);
-  assert.equal(f.day().learningWords.length, 5);
+  assert.equal(f.day().learningWords.length, 7);
   assert.equal(f.preview().completedNewCount, 0);
   f.finishMemory();
   assert.equal(f.day().studiedWords.length, 2);
@@ -457,7 +677,7 @@ test('v2 plans separate daily completion goal and group size from old first-view
   assert.equal(f.preview().completedNewCount, 4);
   assert.equal(f.preview().remainingNewCount, 0);
   assert.equal(f.day().paused, true);
-  assert.equal(f.day().flow?.window.members.length, 4);
+  assert.equal(f.day().flow?.window.members.length, 6);
   const saved = f.store.snapshot();
   f.reopen();
   assert.deepEqual(f.store.snapshot(), saved);
@@ -476,6 +696,7 @@ test('one explicit click extends the preserved window for one group, including a
   );
   assert.deepEqual(f.store.snapshot(), unchanged);
   f.begin({ deck });
+  f.reopenWithFiveWordWindow();
   f.prepare();
   f.group();
   const dayId = f.day().id;
@@ -556,16 +777,71 @@ test('one explicit click extends the preserved window for one group, including a
   );
 });
 
+test('adding twenty words after an older group reuses four examples and prepares only the 26 reachable candidates', async (t) => {
+  const f = await fixture(t, 10, 20);
+  const deck = Array.from({ length: 60 }, (_, index) => ({
+    spelling: `practice${index}`,
+    meaning: `词义${index}`,
+    phonetic: '',
+  }));
+  f.begin({ deck });
+  f.reopenWithFiveWordWindow();
+  f.begin({ deck });
+  f.prepare();
+  for (let i = 0; i < 10; i++) {
+    const { word, id } = f.visit();
+    f.act({ ...f.context(), type: 'window_familiar', session: 'learning', word, visitId: id });
+  }
+  f.finishSpelling();
+  const oldGroup = f.day().flow!;
+  f.act({ ...f.context(), type: 'skip_group_translation', groupId: oldGroup.groupId });
+  const completed = f.day().flow!.groups[0]!.words;
+  assert.equal(completed.length, 10);
+  assert.deepEqual(miniPreparationWords(f.day()), []);
+  f.reopenWithFiveWordWindow();
+  const carried = f.day().flow!.window.members;
+  assert.equal(carried.length, 4);
+  assert.deepEqual(f.day().flow!.candidates, deck.slice(0, 15));
+  f.begin({ deck, extraGroupForDate: f.preview(deck).date });
+  const day = f.day();
+  const targets = miniPreparationWords(day);
+  assert.equal(day.flow!.groupAdmission, 'sliding');
+  assert.deepEqual(day.flow!.candidates, deck.slice(0, 37));
+  assert.equal(day.flow!.window.size, 7);
+  assert.equal(day.flow!.window.members.length, 7);
+  assert.deepEqual(day.flow!.window.members.slice(0, carried.length), carried);
+  assert.equal(day.flow!.groupTarget, 20);
+  assert.equal(targets.length, 26);
+  assert.equal(new Set(targets.map((word) => word.spelling)).size, 26);
+  assert.ok(targets.every((word) => !completed.some((old) => old.spelling === word.spelling)));
+  assert.ok(!targets.some((word) => word.spelling === deck[36]?.spelling));
+  assert.equal(
+    targets.filter((word) => day.sentences.some((s) => s.word.spelling === word.spelling)).length,
+    4,
+  );
+  assert.equal(f.preview(deck).completedNewCount, 10);
+  assert.throws(() =>
+    f.act({
+      ...f.context(),
+      type: 'add_sentences',
+      sentences: [{ word: deck[36]!, english: 'Out of scope.', chinese: '范围以外。' }],
+    }),
+  );
+  f.reopen();
+  assert.deepEqual(miniPreparationWords(f.day()), targets);
+});
+
 test('an extra group extends its existing material pool and a new day starts a fresh window on the regular allowance', async (t) => {
   const f = await fixture(t, 1, 3);
   f.begin();
   f.prepare();
   f.group();
   const regular = f.day();
-  const pool = miniPreparationWords(regular);
+  const pool = regular.flow!.candidates;
   f.begin({ extraGroupForDate: f.preview().date });
-  assert.ok(miniPreparationWords(f.day()).length > pool.length);
-  assert.deepEqual(miniPreparationWords(f.day()).slice(0, pool.length), pool);
+  assert.ok(f.day().flow!.candidates.length > pool.length);
+  assert.deepEqual(f.day().flow!.candidates.slice(0, pool.length), pool);
+  assert.equal(miniPreparationWords(f.day()).length, 9);
   assert.deepEqual(f.day().sentences, regular.sentences);
   f.prepare();
   f.memory();
@@ -650,6 +926,7 @@ test('a review-only day with no due words differs from one whose due review fini
 test('v2 all due words precede new learning, newGroup cannot bypass pending review, and yesterday’s tail restarts from full cards', async (t) => {
   const f = await fixture(t, 7, 7);
   f.begin();
+  f.reopenWithFiveWordWindow();
   f.prepare();
   f.group();
   const oldId = f.day().id;
@@ -787,6 +1064,121 @@ for (const mode of ['normal', 'reviewOnly', 'rest'] as const) {
 }
 const rejectsPlanAction = (error: unknown) =>
   error instanceof LearningError && error.code === 'MINI_PLAN_CONFLICT';
+
+test('Finish consumes an early balanced date even when supported spelling keeps its original ideal date', async (t) => {
+  const f = await fixture(t, 2, 2);
+  const seed = f.store.snapshot();
+  const base = swiftTime(new Date('2026-12-01T02:00:00Z'));
+  // Equal ideal dates put the second word one day earlier to balance the workload.
+  for (const word of words.slice(0, 2)) {
+    for (const offset of [0, 2, 4]) {
+      const at = base + offset * 86400;
+      recordFlowSchedule(seed, {
+        id: randomUUID(),
+        word,
+        kind: 'review',
+        sourceId: randomUUID(),
+        occurredAt: at,
+        recordedAt: at,
+        timezone,
+        meaning: 'Good',
+        spelling: offset === 0 ? null : 'Good',
+        evidence: 'self_report',
+        nextDay: false,
+        reasons: ['先前复习'],
+      });
+    }
+  }
+  const early = seed.scheduling.flow.cards[1];
+  assert.ok(early && early.dueAt < seed.scheduling.flow.cards[0]!.dueAt);
+  const now = early.dueAt + 12 * 3600;
+  f.setDate(new Date((now + 978307200) * 1000).toISOString());
+  const restoreVersion13 = (snapshot: typeof seed) => {
+    f.store.close();
+    const db = new DatabaseSync(f.filename);
+    db.prepare('UPDATE mini_state SET body = ? WHERE id = 1').run(JSON.stringify(snapshot));
+    db.exec('PRAGMA user_version = 13');
+    db.close();
+    f.reopen();
+  };
+  restoreVersion13(seed);
+  f.begin({ intent: 'review' });
+  assert.deepEqual(f.day().reviewWords, [early.word]);
+  f.judgeClear(early.word);
+  f.finishSpelling('review');
+  const completed = f.act({ ...f.context(), type: 'complete_review' });
+  assert.equal(f.preview().dueCount, 0);
+  assert.equal(f.preview().canStartReview, false);
+  assert.equal(f.day().phase, 'finished');
+  const card = completed.scheduling.flow.cards.at(-1);
+  assert.ok(card);
+  assert.equal(card.idealDueAt, early.idealDueAt);
+  assert.equal(card.dueAt, nextFlowDay(now, timezone));
+  assert.deepEqual(card.spelling, early.spelling);
+  assert.throws(() => f.begin({ intent: 'review' }), rejectsPlanAction);
+
+  // Version 13 kept today's allocation and opened another group in the Finish transaction.
+  const legacy = structuredClone(completed);
+  const oldCard = legacy.scheduling.flow.cards.at(-1)!;
+  oldCard.dueAt = early.dueAt;
+  legacy.scheduling.flow.changes.at(-1)!.after = structuredClone(oldCard);
+  const started = legacy.ledger.days.at(-1)!.reviewFinishedAt!;
+  applyMiniPlannedAction(
+    legacy,
+    {
+      type: 'begin',
+      target: 'daily',
+      intent: 'review',
+      timezone,
+      deck: [],
+      flowVersion: 'sliding-window-v2',
+    },
+    started,
+    started,
+    timezone,
+  );
+  const duplicate = legacy.ledger.days.at(-1)!;
+  assert.deepEqual(duplicate.reviewWords, [early.word]);
+  restoreVersion13(legacy);
+  const repaired = f.store.snapshot();
+  assert.equal(f.preview().dueCount, 0);
+  assert.equal(f.preview().pendingGroups.length, 0);
+  assert.equal(repaired.planning.activeDayId, completed.planning.activeDayId);
+  assert.equal(repaired.planning.sessions.at(-1)?.pauseReason, 'ended');
+  assert.ok(repaired.ledger.days.at(-1)?.archivedAt);
+  assert.deepEqual(repaired.ledger.days.at(-1)?.review, duplicate.review);
+  assert.deepEqual(repaired.ledger.days[0], completed.ledger.days[0]);
+  assert.deepEqual(repaired.scheduling.flow.cards, completed.scheduling.flow.cards);
+  assert.deepEqual(repaired.scheduling.flow.events, completed.scheduling.flow.events);
+  assert.deepEqual(repaired.scheduling.flow.changes.slice(0, -1), legacy.scheduling.flow.changes);
+  f.reopen();
+  assert.deepEqual(f.store.snapshot(), repaired);
+
+  // An answer in the already opened group must remain resumable after the repair.
+  applyMiniPlannedAction(
+    legacy,
+    {
+      type: 'choose_judgment',
+      target: 'daily',
+      dayId: duplicate.id,
+      session: 'review',
+      word: early.word,
+      judgment: 'clear',
+    },
+    started,
+    started,
+    timezone,
+  );
+  restoreVersion13(legacy);
+  assert.deepEqual(f.day(), duplicate);
+  assert.equal(f.preview().dueCount, 1);
+  f.act({ ...f.context(), session: 'review', type: 'advance_judgment', word: early.word });
+  f.finishSpelling('review');
+  f.act({ ...f.context(), type: 'complete_review' });
+  assert.equal(f.preview().dueCount, 0);
+  f.setDate(new Date((card.dueAt + 978307200) * 1000).toISOString());
+  assert.equal(f.preview().dueCount, 2);
+});
 
 async function smallReviewWithSixDue(t: TestContext) {
   const f = await fixture(t, 6, 6);

@@ -79,10 +79,13 @@ export const miniWindowEventSchema = miniWindowVisitSchema.extend({
   confirmedAt: timestamp,
   sequence: z.number().int().positive(),
 });
+export const miniDefaultWindowSize = 7;
+// The final pass freezes a group before another word can enter the window.
+const maxPreparationWords = 50 + miniDefaultWindowSize - 1;
 export const miniWindowSchema = z
   .object({
     version: z.literal('interleaved-v2'),
-    size: z.literal(5),
+    size: z.literal([5, miniDefaultWindowSize]),
     gap: z.literal(3),
     members: z
       .array(
@@ -95,13 +98,17 @@ export const miniWindowSchema = z
           })
           .strict(),
       )
-      .max(5),
+      .max(miniDefaultWindowSize),
     visit: miniWindowVisitSchema.nullable(),
     events: z.array(miniWindowEventSchema),
     sequence: z.number().int().nonnegative(),
     forceUnseen: z.boolean(),
   })
-  .strict();
+  .strict()
+  .refine((window) => window.members.length <= window.size, {
+    path: ['members'],
+    message: '窗口成员数量超过保存的窗口容量。',
+  });
 export type MiniWindow = z.infer<typeof miniWindowSchema>;
 export type MiniWindowVisit = z.infer<typeof miniWindowVisitSchema>;
 export type MiniWindowEvent = z.infer<typeof miniWindowEventSchema>;
@@ -322,6 +329,8 @@ export const miniFlowSchema = z
     extraGroupTarget: z.number().int().positive().optional(),
     completedBeforeRun: z.number().int().nonnegative(),
     groupSize: z.number().int().min(1).max(50),
+    // Absent on the earliest sliding groups, which keep their original visit order.
+    groupAdmission: z.enum(['fixed', 'sliding']).optional(),
     candidates: z.array(miniWordSchema).max(100_000),
     candidateIndex: z.number().int().nonnegative(),
     window: miniWindowSchema,
@@ -330,7 +339,7 @@ export const miniFlowSchema = z
     groupStartedAt: timestamp,
     groupTarget: z.number().int().min(0).max(50),
     groupWords: z.array(miniWordSchema).max(50),
-    writingDrafts: z.array(miniWritingPromptSchema).max(55).optional(),
+    writingDrafts: z.array(miniWritingPromptSchema).max(maxPreparationWords).optional(),
     translationWords: z.array(miniWordSchema),
     groups: z.array(
       z
@@ -1294,7 +1303,7 @@ export const miniActionSchema = z
     contextual
       .extend({
         type: z.literal('add_sentences'),
-        sentences: z.array(miniSentenceSchema).min(1).max(5),
+        sentences: z.array(miniSentenceSchema).min(1).max(maxPreparationWords),
       })
       .strict(),
     contextual

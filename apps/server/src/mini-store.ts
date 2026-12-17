@@ -68,10 +68,18 @@ import { translationReview, type TranslationAssessment } from './mini-translatio
 import { legacyTimedPauseIds, withoutMiniPlanMinutes } from './mini-plan-migration.js';
 import { groupPendingMiniReviews } from './mini-review-groups.js';
 import { markLegacyMiniReviewPrompts } from './mini-review-prompt-migration.js';
+import { miniGroupExampleWords } from './mini-flow.js';
+import {
+  assignedExampleWords,
+  selectGroupExamples,
+  type MiniExampleProvider,
+  missingGroupExamples,
+} from './mini-example-selection.js';
 import { LearningError } from './learning-store.js';
 import {
   isMiniDayOnDate,
   localDay,
+  resumePendingSpellingCorrections,
   swiftTime,
   unixDate,
   validateMiniFacts,
@@ -81,6 +89,7 @@ import {
 import {
   applyFlowAssessment,
   flowMemory,
+  miniSpellingWeightLimit,
   observeMiniFlowScheduling,
   rebuildMiniFlowDueSchedules,
   repairMiniReviewPromptSchedules,
@@ -88,6 +97,7 @@ import {
 } from './mini-flow-scheduler.js';
 import {
   applyMiniPlannedAction,
+  archiveDuplicateMiniReviews,
   currentMiniPlanSession,
   enforceMiniDueGate,
   miniPlanContext,
@@ -111,6 +121,7 @@ import {
 interface MiniCommandAuthorization {
   sourceMessageId?: string;
   localAudio?: true;
+  exampleGroup?: { dayId: string; groupId?: string };
   writingGroupId?: string;
   writingCandidates?: Pick<ReturnType<typeof miniWritingPreparation>, 'words' | 'directions'>;
 }
@@ -181,6 +192,7 @@ function emptySnapshot(): MiniSnapshot {
 }
 
 export class MiniStore {
+  private validatedState?: { stored: string; canonical: string };
   private phrasesCache?: {
     changes: number;
     audio?: { sentence: MiniSentence; at: number }[];
@@ -191,6 +203,9 @@ export class MiniStore {
   private readonly now: () => Date;
   private readonly timezone: string;
   private closed = false;
+  // Historical examples remain available even if the optional library is offline.
+  private exampleProvider: MiniExampleProvider = () => ({});
+  private exampleInputs = 0;
   private discussionProvider?: (
     word: MiniWord,
     submittedAt: number,
@@ -215,7 +230,7 @@ export class MiniStore {
       const version = z
         .object({ user_version: z.number() })
         .parse(this.db.prepare('PRAGMA user_version').get()).user_version;
-      if (version > 13)
+      if (version > 14)
         throw new Error('This mini database was created by a newer LingoWeave version.');
       if (version === 0)
         this.db.exec(`
@@ -259,10 +274,14 @@ export class MiniStore {
           initial.ledger.days.at(-1)?.id ??
           null;
       validateMiniFacts(initial);
+      if (resumePendingSpellingCorrections(initial)) {
+        initial.revision += 1;
+        validateMiniFacts(initial);
+      }
       validateMiniPlanning(initial);
       validateMiniTeaching(initial);
       validateMiniScheduling(initial);
-      validateMiniFlowScheduling(initial, undefined, { allowArchivedDueDates: version < 13 });
+      validateMiniFlowScheduling(initial, undefined, { allowArchivedDueDates: version < 14 });
       if (version < 8 || JSON.stringify(initial) !== JSON.stringify(this.snapshot()))
         this.atomic(() => {
           this.save(initial);
@@ -306,20 +325,25 @@ export class MiniStore {
           }
           this.db.exec('PRAGMA user_version = 11');
         });
-      if (version < 13)
+      if (version < 14)
         this.atomic(() => {
           const current = this.snapshot();
           const at = swiftTime(this.now());
           const marked = version < 12 ? markLegacyMiniReviewPrompts(this.db, current) : 0;
           if (marked > 0) repairMiniReviewPromptSchedules(current, at);
+          const changes = current.scheduling.flow.changes;
+          const previousCount = changes.length;
           const rebuilt = rebuildMiniFlowDueSchedules(current, at);
+          if (rebuilt) archiveDuplicateMiniReviews(current, changes.slice(previousCount), at);
           if (marked > 0 || rebuilt) {
+            validateMiniFacts(current);
+            validateMiniPlanning(current);
             validateMiniTeaching(current);
             validateMiniFlowScheduling(current);
             current.revision += 1;
             this.save(current);
           }
-          this.db.exec('PRAGMA user_version = 13');
+          this.db.exec('PRAGMA user_version = 14');
         });
       validateMiniFacts(this.snapshot());
       validateMiniPlanning(this.snapshot());
@@ -331,14 +355,23 @@ export class MiniStore {
     }
   }
 
+  private readState(): { state: MiniSnapshot; canonical: string } {
+    const stored = stateRow.parse(
+      this.db.prepare('SELECT body FROM mini_state WHERE id = 1').get(),
+    ).body;
+    if (this.validatedState?.stored === stored) {
+      const { canonical } = this.validatedState;
+      // Both cache writers serialize a schema-validated snapshot. Callers may
+      // mutate their copy. Matching the actual SQL body also handles a rollback.
+      return { state: JSON.parse(canonical) as MiniSnapshot, canonical };
+    }
+    const state = miniSnapshotSchema.parse(withoutMiniPlanMinutes(JSON.parse(stored)));
+    const canonical = JSON.stringify(state);
+    this.validatedState = { stored, canonical };
+    return { state, canonical };
+  }
   snapshot(): MiniSnapshot {
-    return miniSnapshotSchema.parse(
-      withoutMiniPlanMinutes(
-        JSON.parse(
-          stateRow.parse(this.db.prepare('SELECT body FROM mini_state WHERE id = 1').get()).body,
-        ),
-      ),
-    );
+    return this.readState().state;
   }
   dataMetrics() {
     const events = z
@@ -444,6 +477,26 @@ export class MiniStore {
   }
   setAssessmentDiscussionProvider(provider: NonNullable<MiniStore['discussionProvider']>) {
     this.discussionProvider = provider;
+  }
+  bindCachedExamples(state: MiniSnapshot, day: MiniDay) {
+    if (!day.flow) return state;
+    const sentences = missingGroupExamples(state, day, this.exampleProvider);
+    if (!sentences.length) return state;
+    return this.aiCommand(
+      {
+        requestId: randomUUID(),
+        expectedRevision: state.revision,
+        action: { type: 'add_sentences', target: 'daily', dayId: day.id, sentences },
+      },
+      { exampleGroup: { dayId: day.id, groupId: day.flow.groupId } },
+    );
+  }
+  setExampleProvider(provider: MiniExampleProvider) {
+    this.exampleProvider = provider;
+  }
+  /** In-process invalidation for background lesson inputs, independent of ordinary card writes. */
+  get exampleInputVersion() {
+    return this.exampleInputs;
   }
   pendingAssessments(): MiniAssessmentSource[] {
     const completed = new Set(
@@ -583,6 +636,7 @@ export class MiniStore {
     const spelling = sessions
       .flatMap((session) => session.spellingAttempts)
       .filter((item) => sameWord(item.word, word) && item.submittedAt <= at);
+    const firstErrors = spelling.filter((item) => item.kind === 'first' && !item.correct);
     const exposures = state.teaching.exposures.filter(
       (event) => sameWord(event.word, word) && event.at <= at,
     );
@@ -743,8 +797,11 @@ export class MiniStore {
           windowEvents: events.length,
           memoryFailures: events.filter((event) => !event.remembered).length,
           spellingAttempts: spelling.length,
-          firstSpellingErrors: spelling.filter((item) => item.kind === 'first' && !item.correct)
-            .length,
+          firstSpellingErrors: firstErrors.length,
+          spellingWeightLimitPerSession: miniSpellingWeightLimit,
+          weightedFirstSpellingErrors: firstErrors.filter(
+            (item) => item.encounter <= miniSpellingWeightLimit,
+          ).length,
           recentRecordLimit: 100,
         },
         wordContext: capturedAtSubmission
@@ -974,9 +1031,9 @@ export class MiniStore {
       .run(requestId.toLowerCase(), hash, revision);
   }
   private save(snapshot: MiniSnapshot) {
-    this.db
-      .prepare('UPDATE mini_state SET body = ? WHERE id = 1')
-      .run(JSON.stringify(miniSnapshotSchema.parse(snapshot)));
+    const stored = JSON.stringify(miniSnapshotSchema.parse(snapshot));
+    this.db.prepare('UPDATE mini_state SET body = ? WHERE id = 1').run(stored);
+    this.validatedState = { stored, canonical: stored };
   }
   importLegacy(raw: MiniImport): MiniSnapshot {
     const input = miniImportSchema.parse(raw);
@@ -1009,6 +1066,7 @@ export class MiniStore {
       };
       initializeMiniScheduling(state);
       validateMiniFacts(state);
+      resumePendingSpellingCorrections(state);
       for (const day of state.ledger.days) day.timezone ??= input.timezone ?? this.timezone;
       state.planning.activeDayId =
         state.ledger.days.find((day) => day.phase !== 'finished' && !day.paused)?.id ??
@@ -1026,6 +1084,7 @@ export class MiniStore {
         .run(hash, JSON.stringify(source), swiftTime(this.now()));
       this.save(state);
       this.receipt(requestId, hash, state.revision);
+      this.exampleInputs++;
       return state;
     });
   }
@@ -1093,7 +1152,7 @@ export class MiniStore {
           '稳定偏好必须来自已保存且授权的用户消息。',
           403,
         );
-      const state = this.snapshot();
+      const { state, canonical: before } = this.readState();
       if (!state.imported)
         throw new LearningError('MINI_IMPORT_REQUIRED', '请先迁入原有学习记录。');
       // A delayed hide describes a past observation. closeVisible checks both the
@@ -1105,6 +1164,28 @@ export class MiniStore {
       // A group-bound writing batch only appends missing materials. Validate it
       // against the current targets even when a learner event advanced the revision.
       const materialAction = input.action;
+      const examples = authorization.exampleGroup;
+      const exampleDay =
+        actor === 'ai' && materialAction.type === 'add_sentences' && examples
+          ? state.ledger.days.find(
+              (day) =>
+                day.id === materialAction.dayId &&
+                day.id === examples.dayId &&
+                day.flow?.groupId === examples.groupId &&
+                day.phase !== 'finished',
+            )
+          : undefined;
+      if (examples && materialAction.type === 'add_sentences') {
+        if (!exampleDay) throw new LearningError('MINI_PLAN_CONFLICT', '这组例句任务已经结束。');
+        // Keep concurrently saved examples. A resized or legacy sliding group
+        // can move a previously assigned word out of this group's lesson.
+        const targets = miniGroupExampleWords(exampleDay);
+        materialAction.sentences = materialAction.sentences.filter(
+          (s) =>
+            targets.some((w) => sameWord(w, s.word)) &&
+            !exampleDay.sentences.some((saved) => sameWord(saved.word, s.word)),
+        );
+      }
       const writingDay =
         actor === 'ai' && materialAction.type === 'publish_writing' && authorization.writingGroupId
           ? state.ledger.days.find(
@@ -1115,8 +1196,9 @@ export class MiniStore {
           : undefined;
       if (materialAction.type === 'publish_writing' && authorization.writingGroupId && !writingDay)
         throw new LearningError('MINI_PLAN_CONFLICT', '这组学习已经结束。');
-      const concurrentWriting = writingDay && input.expectedRevision < state.revision;
-      if (state.revision !== input.expectedRevision && !delayedHide && !concurrentWriting)
+      const concurrentMaterial =
+        (writingDay || exampleDay) && input.expectedRevision < state.revision;
+      if (state.revision !== input.expectedRevision && !delayedHide && !concurrentMaterial)
         throw new LearningError('MINI_REVISION_CONFLICT', '学习进度已更新，请刷新后重试。');
       const assigned = authorization.writingCandidates;
       if (writingDay && assigned && materialAction.type === 'publish_writing') {
@@ -1134,7 +1216,6 @@ export class MiniStore {
           return [{ ...prompt, direction: current.directions[index]! }];
         });
       }
-      const before = JSON.stringify(state);
       // This snapshot passed full validation when opened. Trusted mutators only
       // append schedule events; unchanged words do not need another FSRS replay.
       const previousScheduleEventCount = state.scheduling.flow.events.length;
@@ -1184,19 +1265,24 @@ export class MiniStore {
         receivedAt,
         input.requestId.toLowerCase(),
       );
-      if (!measurement) {
-        if (!applyMiniTeachingAction(state, input.action, occurredAt))
-          applyMiniPlannedAction(
-            state,
-            input.action,
-            occurredAt,
-            receivedAt,
-            this.timezone,
-            input.requestId,
-          );
-      }
+      const planning = !measurement && !applyMiniTeachingAction(state, input.action, occurredAt);
+      const previousExamples =
+        planning && action.target === 'daily' ? assignedExampleWords(state) : undefined;
+      if (planning)
+        applyMiniPlannedAction(
+          state,
+          input.action,
+          occurredAt,
+          receivedAt,
+          this.timezone,
+          input.requestId,
+        );
       observeMiniFlowScheduling(state, receivedAt);
       enforceMiniDueGate(state, input.action, receivedAt, this.timezone, reviewSession);
+      if (previousExamples) {
+        const resuming = action.type === 'begin' || (action.type === 'pause' && !action.paused);
+        selectGroupExamples(state, previousExamples, this.exampleProvider, resuming);
+      }
       if (!measurement) observeMiniLearningCommand(state, input.action, occurredAt);
       this.captureAssessmentSubmission(state, input.action);
       this.freezeAssessments(state, input.action);
@@ -1212,6 +1298,12 @@ export class MiniStore {
       if (JSON.stringify(state) !== before) {
         state.revision += 1;
         this.save(state);
+        if (
+          action.type === 'remember_preference' ||
+          action.type === 'forget_preference' ||
+          action.type === 'add_sentences'
+        )
+          this.exampleInputs++;
         this.db
           .prepare(
             'INSERT INTO mini_events (revision,request_id,body,recorded_at) VALUES (?,?,?,?)',

@@ -87,12 +87,12 @@ export class MiniMaterialLibrary {
     }
   }
 
-  context(words: MiniWord[], level: string) {
+  context(words: MiniWord[], level: string, limit = 10) {
     const maximum = level === 'A1' ? 10 : 18;
     return {
       books: this.books,
       error: this.error,
-      candidates: words.slice(0, 10).map((word) => {
+      candidates: words.slice(0, limit).map((word) => {
         const escaped = word.spelling.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const matches = new RegExp(
           `(?:^|[^\\p{L}\\p{N}_\\u002d\\u2010\\u2011])${escaped}(?:$|[^\\p{L}\\p{N}_\\u002d\\u2010\\u2011])`,

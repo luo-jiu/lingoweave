@@ -15,6 +15,7 @@ import {
   type MiniDay,
   type MiniFlowScheduleCard,
   type MiniFlowScheduleEvent,
+  type MiniReviewSession,
   type MiniSnapshot,
   type MiniWord,
   type MiniAssessmentApplication,
@@ -229,11 +230,13 @@ function replay(
         ? Math.max(nextDay, Math.min(meaningfulDue ?? Infinity, spellingDue ?? Infinity))
         : (result?.idealDueAt ?? nextDay);
     const idealDueAt = Math.min(proposal, limit, overdueReview?.idealDueAt ?? Infinity);
-    // A supported spelling attempt saves evidence but does not get a second
-    // allocation (or undo the date just allocated by its meaning judgment).
+    // A review consumes its allocated day even if an unmeasured ability still
+    // has the same future FSRS due time. Its supported spelling keeps the new allocation.
     let dueAt = idealDueAt;
     if (!event.nextDay) {
-      if (result && (!changedAbility || idealDueAt === result.idealDueAt)) dueAt = result.dueAt;
+      const consumed = startsReview && result && result.dueAt < nextDay;
+      if (result && !consumed && (!changedAbility || idealDueAt === result.idealDueAt))
+        dueAt = result.dueAt;
       else if (idealDueAt !== nextDay && idealDueAt !== limit)
         dueAt = balancedDue(idealDueAt, event);
     }
@@ -304,6 +307,23 @@ export function recordFlowSchedule(state: MiniSnapshot, raw: Omit<MiniFlowSchedu
 }
 const reviewHelpReason = '初选前已有帮助，不追加回忆成功；次日再复习。';
 type ScheduleInput = Omit<MiniFlowScheduleEvent, 'load'>;
+export const miniSpellingWeightLimit = 4;
+
+// An encounter counts one first answer per word. Keep later practice and all
+// corrections in the session, including their real exposure times.
+function spellingEvidence(session: MiniReviewSession | undefined, word: MiniWord) {
+  const firstAnswers = session?.spellingAttempts.filter(
+    (attempt) =>
+      attempt.kind === 'first' &&
+      attempt.encounter <= miniSpellingWeightLimit &&
+      sameWord(attempt.word, word),
+  );
+  return {
+    firstSpelling: firstAnswers?.[0],
+    failed: firstAnswers?.filter((attempt) => !attempt.correct).length ?? 0,
+  };
+}
+
 function reviewScheduleId(dayId: string, word: MiniWord) {
   return `review/${dayId}/${flowSenseId(word)}`;
 }
@@ -338,11 +358,7 @@ function reviewScheduleEvents(
           ? item.beforeJudgmentCount <= firstIndex && item.at <= first.selectedAt
           : item.at < first.selectedAt),
     );
-  const spelling = review.spellingAttempts.filter(
-    (attempt) => sameWord(attempt.word, word) && attempt.kind === 'first',
-  );
-  const failed = spelling.filter((attempt) => !attempt.correct).length;
-  const firstSpelling = spelling[0];
+  const { failed, firstSpelling } = spellingEvidence(review, word);
   const exposureAt = Math.max(
     firstSpelling?.lastAnswerRevealAt ?? first.selectedAt,
     firstSpelling?.lastPotentialHelpAt ?? -Infinity,
@@ -417,7 +433,7 @@ function reviewScheduleEvents(
         ? { reviewCeilingDays: failed >= 3 || severe ? (1 as const) : (2 as const) }
         : {}),
       reasons: failed
-        ? [`拼写有 ${failed} 轮首答错误，订正不另算失败；次日再复习。`]
+        ? [`本次排期计入 ${failed} 轮拼写首答错误，订正不另计。次日再复习。`]
         : [
             firstSpelling.helpDuringAttempt
               ? '本次拼写作答前已主动取用提示，仅作支持练习。'
@@ -508,10 +524,10 @@ export function observeMiniFlowScheduling(state: MiniSnapshot, at: number) {
       const group = day.flow.groups.find((item) =>
         skipped ? item.id === sourceId : item.translationAttemptIds.includes(sourceId),
       );
-      const spellingMisses =
-        (group?.spelling ?? day.learning)?.spellingAttempts.filter(
-          (item) => sameWord(item.word, completed.word) && item.kind === 'first' && !item.correct,
-        ).length ?? 0;
+      const { failed: spellingMisses } = spellingEvidence(
+        group?.spelling ?? day.learning,
+        completed.word,
+      );
       const reviewCeilingDays =
         spellingMisses >= 3 || memoryMisses >= 3
           ? 1
@@ -709,7 +725,10 @@ export function rebuildMiniFlowDueSchedules(state: MiniSnapshot, at: number): bo
       recordedAt: at,
       before,
       after,
-      reason: '按同一词义的原始记录（含音标或大小写变体）、当地自然日和当时负荷重新计算排期。',
+      reason:
+        before.dueAt <= before.updatedAt && after.dueAt > before.updatedAt
+          ? '本次复习已完成，按原始作答重新计算下一次复习日期，移除已用过的错峰日期。'
+          : '按同一词义的原始记录（含音标或大小写变体）、当地自然日和当时负荷重新计算排期。',
       parameters: parameterRecord,
     });
   }

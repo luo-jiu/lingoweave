@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import {
@@ -182,6 +183,36 @@ test('mini requires an explicit one-time import; reimport and receipts never ove
     hasCode('MINI_ALREADY_IMPORTED'),
   );
   assert.deepEqual(data.reopen().snapshot(), before);
+});
+
+test('a rolled-back card command and caller mutations never leak into a subsequent snapshot', async (t) => {
+  const data = await fixture(t);
+  const before = data.initialize();
+  const requestId = randomUUID();
+  const begin = () =>
+    data.act(
+      { type: 'begin', target: 'daily', deck: [apple], timezone },
+      requestId,
+      before.revision,
+    );
+  const db = new DatabaseSync(data.filename);
+  try {
+    db.exec(
+      "CREATE TRIGGER fail_event BEFORE INSERT ON mini_events BEGIN SELECT RAISE(ABORT, 'forced rollback'); END",
+    );
+    assert.throws(begin, /forced rollback/);
+    assert.deepEqual(data.store.snapshot(), before);
+    assert.equal(data.store.commandReceipt(requestId), null);
+    db.exec('DROP TRIGGER fail_event');
+    const saved = begin();
+    assert.equal(saved.revision, before.revision + 1);
+    saved.ledger.days.length = 0;
+    const fresh = data.store.snapshot();
+    assert.equal(fresh.ledger.days.length, 1);
+    assert.deepEqual(begin(), fresh);
+  } finally {
+    db.close();
+  }
 });
 
 test('commands preserve first answers, revelations, complete batch rounds and qualitative feedback without rescheduling', async (t) => {

@@ -6,6 +6,7 @@ import {
 } from '@lingoweave/contracts';
 
 export function miniAiTools(kind: ReturnType<typeof miniAiKindSchema.parse>, audioEnabled = false) {
+  if (kind === 'prepare') return ['learning_commit'];
   if (kind === 'dialogue') return ['learning_get_context'];
   const names = [
     'learning_get_context',
@@ -23,7 +24,7 @@ export const miniAiActions: Record<
   MiniAction['type'][]
 > = {
   dialogue: [],
-  prepare: ['add_sentences', 'create_focus', 'update_focus'],
+  prepare: ['add_sentences'],
   writing: ['publish_writing', 'create_focus', 'update_focus'],
   feedback: ['qualitative_feedback', 'create_focus', 'update_focus'],
   advisor: [
